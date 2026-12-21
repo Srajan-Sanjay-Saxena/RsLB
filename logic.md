@@ -1,0 +1,331 @@
+# RsLb design log
+
+Questions I asked while designing RsLb, with the answers we settled on. They
+are grouped by topic, roughly in the order the project was built.
+
+---
+
+## 1. Strategies and generics
+
+### What does `impl<S: NodeSelector> LoadBalancer<S>` mean?
+
+Two things happen in that line:
+
+- `LoadBalancer<S>` is a generic struct. `S` is a placeholder for the concrete
+  strategy type, such as `LoadBalancer<RoundRobin>` or
+  `LoadBalancer<LeastConnection>`.
+- `<S: NodeSelector>` is a trait bound: "for every type `S` that implements
+  `NodeSelector`, these methods exist on `LoadBalancer<S>`."
+
+Writing `impl LoadBalancer<RoundRobin>` would give the methods to the
+round-robin version only. The generic `impl` gives them to every strategy.
+
+`S` is not a trait object. It's a compile-time placeholder, and Rust generates
+a separate copy of the code for each concrete strategy. That's static dispatch:
+no `dyn`, no vtable.
+
+### But `NodeSelector` is implemented on the strategies, not on `LoadBalancer`?
+
+Right, and that's why the bound exists. `RoundRobin` and `LeastConnection`
+implement `NodeSelector`. When we write `LoadBalancer<RoundRobin>`, Rust sets
+`S = RoundRobin` and checks that `RoundRobin: NodeSelector`. We're not
+implementing `NodeSelector` for `LoadBalancer`. We're saying `LoadBalancer`
+works with any strategy that implements it.
+
+### Should `select_node` take `&mut self` or `&self`?
+
+`&self`. Many Tokio tasks select a backend at the same time through one shared
+pool. `&mut self` would need exclusive access, which means a `Mutex` around the
+whole strategy. Making the round-robin index an `AtomicUsize` lets every task
+call `select_node(&self)` with no lock. The trait also requires
+`Send + Sync`, because the strategy is shared across threads.
+
+### How does least-connections pick a backend?
+
+It scans the backends and picks the one with the smallest
+`active_connections`. `min_by_key` returns the first minimum, so ties go to the
+earlier backend. An empty list returns `None`.
+
+A hand-written loop works too, but these mistakes are easy to make:
+
+- Starting the running minimum at `0` instead of `usize::MAX`.
+- Comparing an `AtomicUsize` directly instead of calling `.load()`.
+- Using `<=` (ties go to the last backend) instead of `<`.
+- Returning `Some(0)` for an empty list, which panics when indexed.
+
+### How does smooth weighted round-robin work, and why a `Mutex`?
+
+It's nginx's algorithm. For every selection:
+
+1. Add each backend's weight to its current value.
+2. Pick the backend with the highest current value.
+3. Subtract the total weight from the picked backend's current value.
+
+With weights 5, 1, 1 the order is A A B A C A A. Heavy backends get their share
+spread out, not in a burst.
+
+`total_weights` and the current values have to be initialised on the first
+selection, when the nodes are known, and every selection updates several values
+together. Atomics can't update several values as one step, so both fields live
+in one `Mutex<SmoothWrrState>`. The lock is held only for a few additions.
+
+### Why is weight a `u32`, and what does 0 mean?
+
+A negative weight makes no sense, so `u32`. A weight of 0 defaults to 1 in
+`Backend::new`. That is the only place a `BackendConfig` becomes a `Backend`,
+so every backend in the pool has a weight of at least 1.
+
+### How does the random strategy stay in bounds?
+
+`rand::rng().random_range(0..nodes.len())`. The range `0..len` excludes `len`,
+so the index is always valid. In rand 0.10, `random_range` comes from the
+`RngExt` trait.
+
+---
+
+## 2. Memory ordering
+
+### Does `Ordering::Relaxed` mean other threads might not see the update?
+
+No. `Relaxed` still makes every operation on that one variable atomic:
+
+- 100 threads doing `fetch_add(1, Relaxed)` lose no increments.
+- Each `fetch_add` gets a unique previous value.
+
+What `Relaxed` doesn't give is ordering between different variables. If
+thread A stores `DATA = 100` and then `READY = true`, both `Relaxed`, thread B
+can see `READY == true` and still read the old `DATA`.
+
+Our counters only need "no lost updates". They don't publish other data, so
+`Relaxed` is enough. `Acquire`/`Release` would only matter if a counter were
+used to signal that some other memory is ready.
+
+---
+
+## 3. Sharing state: Arc
+
+### Why `Arc<LoadBalancer<S>>` (later `Arc<Pool<S>>`)?
+
+`tokio::spawn` needs `'static` futures, so a task can't borrow a local. Each
+task gets its own `Arc` clone, and all clones point to the same pool. Cloning
+copies a pointer and bumps a counter. It doesn't copy the backends or the
+strategy. Everything we mutate through the shared pool is atomic (or behind a
+`Mutex` for SWRR), so no outer `Mutex` is needed.
+
+### Should L4 and L7 receive the strategy, or the pool?
+
+The pool. If the modes received `nodes` and `strategy` separately, each mode
+would need to know how the load balancer is built. Instead each mode calls
+`pool.select_backend()` and doesn't know whether it's round-robin or
+least-connections:
+
+- `Pool`: owns the backends and the strategy, and decides which backend is used.
+- `L4`: TCP connections and raw byte forwarding.
+- `L7`: HTTP requests and HTTP forwarding.
+
+We later moved from passing `Arc<LoadBalancer<S>>` to passing `Arc<Pool<S>>`,
+because the modes only need the pool.
+
+### Where should `total_connections` live?
+
+In `Pool`. It describes the traffic the pool distributes, and keeping it there
+means the modes don't need an extra argument. They update it through the pool.
+
+### When do you need an `Arc` on an inner field too, like `Vec<Arc<Backend>>`?
+
+When something must keep using an item after it has been removed from its
+container. Example: once health checks can remove a backend at runtime, the
+list sits behind a lock. A connection that holds `&Backend` into that list must
+keep the read lock for the whole connection, which blocks the health checker
+forever. With `Arc<Backend>`, the connection clones the `Arc`, drops the lock
+immediately, and the backend stays alive until its last connection finishes.
+
+Other cases: the same backend in several route groups that must share one
+counter, a hot reload that must keep counters, a task that needs just one
+backend. Today the backend list never changes after startup, so
+`Vec<Backend>` is enough.
+
+---
+
+## 4. RAII guards
+
+### What's wrong with a manual `release_backend(index)`?
+
+Every early `return` or `?` between acquire and release skips the release, and
+the counter stays incremented forever. The load balancer then thinks the
+backend has a connection that no longer exists. If a client can trigger that
+error path on purpose, it becomes a denial of service: least-connections stops
+using a healthy backend.
+
+### How does a guard fix it?
+
+The guard increments the counter when it's created, and its `Drop`
+decrements it. Rust runs `drop` on every exit path: normal completion, early
+`return`, `?`, panic unwind, and task cancellation. There's no release call to
+forget.
+
+Things to keep in mind:
+
+- `let _ = Guard::new(..)` drops the guard immediately. Bind it with
+  `let _guard = ...`.
+- `std::mem::forget` and process abort skip `drop`.
+- A task that hangs forever holds its guard forever. Timeouts fix that.
+
+### Why does the guard store `&AtomicUsize` and not `Arc<AtomicUsize>`?
+
+The atomic gives mutability through a shared reference. The handler owns an
+`Arc<Pool<S>>`, the pool owns the backends, so the borrowed counter is valid
+for as long as the guard lives. The guard doesn't need its own ownership.
+
+### Why one `ConnectionGuard` for both L4 and L7?
+
+Both modes do the same accounting: +1 to the pool's `total_connections` and
+the backend's `active_connections` on start, -1 to `active_connections` on
+end. The guard lives in `connection.rs` and is used per TCP connection in L4
+and per HTTP request in L7. Because the guard does the `total_connections`
+increment, the accept loops must not increment it again, or every connection
+is counted twice.
+
+---
+
+## 5. L4 vs L7
+
+### Do L4 and L7 handle a connection the same way?
+
+No.
+
+| | L4 | L7 |
+| --- | --- | --- |
+| Reads | Nothing, raw bytes | HTTP method, path, headers, body |
+| Backend chosen | Once per TCP connection | Once per HTTP request |
+| Keep-alive | All requests on a connection go to one backend | Each request can go to a different backend |
+| Can change traffic | No | Yes: Host, URI, headers |
+| Backend down | Client connection is dropped | Client gets a proper 502 |
+
+The accept loop and `pool.select_backend()` are the same. Connection handling
+is not, so each mode has its own handler.
+
+### Should L7 parse HTTP by hand?
+
+No, use Hyper. Hand parsing is fine for learning, but keep-alive, chunked
+bodies and HTTP/1.1 edge cases are hard to get right. Hyper provides both the
+server side (accepting client requests) and the client side (forwarding to
+backends).
+
+### What does `handle_request` do, step by step?
+
+1. Select a backend. If the pool is empty, return 503.
+2. Copy the backend's address (`SocketAddr` is `Copy`).
+3. Create the guard so the counters are correct on every exit path.
+4. `request.into_parts()`: split the request into metadata (`Parts`) and body
+   without cloning.
+5. `body.collect().await`: the body arrives in chunks; collect it into `Bytes`.
+6. Rewrite the URI to `http://<backend><path_and_query>` and set the `Host`
+   header to the backend.
+7. `forward_request`: rebuild the request with `Full<Bytes>`, send it with the
+   Hyper client, collect the response body, rebuild the response.
+8. Map `ForwardError::BackendRequestFailed` and
+   `ForwardError::BackendResponseReadFailed` to 502.
+
+Hyper then writes the response back to the client.
+
+### Why is the Hyper client cloned per request?
+
+`service_fn` runs once per request, and HTTP/1.1 keep-alive can send many
+requests on one connection. `handle_request` takes the client by value, so the
+closure must clone it each time or it would only have it for the first request.
+`Client::clone` is a cheap handle clone, not a copy of the connection pool.
+Passing `&Client` instead is possible, but the borrow has to outlive the
+returned future, so that change needs care.
+
+### Known limitations of the current L7
+
+- Bodies are fully buffered in memory, not streamed.
+- Hop-by-hop headers (`Connection` and the headers it names) aren't removed.
+- No timeouts.
+
+---
+
+## 6. Modes and module layout
+
+### How do we choose L4 or L7 at runtime?
+
+An enum with a variant per mode, and `LoadBalancer::listen` matches on it:
+
+```rust
+pub enum LBMode {
+    Transport(L4),
+    Application(L7),
+}
+```
+
+Variant names must be unique. `enum LB { Mode(L4), Mode(L7) }` fails with
+`E0428: the name Mode is defined multiple times`. `Mode` is not a keyword; any
+repeated name gives that error.
+
+### Where should `pool`, `strategy` and `backend` live?
+
+Under `pool/`, not under `load_balancer/`. L4 and L7 use the pool directly, so
+putting it under `load_balancer` would make `connection` depend on
+`load_balancer` while `load_balancer` depends on `connection`. Under `pool/`
+the tree matches ownership (the pool owns the backends and the strategy), and
+dependencies point one way:
+
+```
+main -> load_balancer -> connection -> pool (backend, strategy)
+```
+
+---
+
+## 7. TLS termination
+
+### What does TLS termination mean here?
+
+L7 accepts HTTPS from clients, decrypts it, and forwards plain HTTP to the
+backends. The certificate and private key live on the load balancer only.
+
+### Why does `Credentials` hold a `Vec` of certificates?
+
+A certificate chain can hold several certificates: the server certificate, then
+intermediate CA certificates. The server sends the chain during the handshake.
+The private key is kept separately and never sent.
+
+### Why a `TlsTerminator` trait with only `build()`?
+
+The trait only defines the building step. How certificates are loaded and how
+the configuration is built belongs to each implementation. `Tls` builds a
+config with no client authentication. `Mtls` will build one that verifies
+client certificates, behind the same trait.
+
+### Why `RwLock<Option<TlsAcceptor>>`?
+
+The acceptor starts as `None` and becomes `Some` after `build()`. The write
+lock protects that one-time initialisation. A second `build()` returns
+`AlreadyExists`. The read lock protects access in `get_acceptor()`, which
+clones the acceptor and releases the lock before the handshake runs.
+
+### Why `clone_key()` and why clone the acceptor?
+
+`PrivateKeyDer` isn't an ordinary `Clone` type; `clone_key()` makes an explicit
+owned copy for the server config. `TlsAcceptor` shares its config through an
+`Arc`, so cloning it into every connection task is cheap and doesn't rebuild
+any cryptographic state. The acceptor is built once, before the accept loop.
+
+### How does one function serve both HTTP and HTTPS?
+
+`serve_http_connection` is generic over the stream:
+`I: AsyncRead + AsyncWrite + Unpin + Send + 'static`. A plain `TcpStream` and a
+`TlsStream` both satisfy that, so the HTTP code is shared. In HTTPS mode the
+listener runs `acceptor.accept(stream)` first and serves HTTP over the
+resulting TLS stream. ALPN advertises `http/1.1`.
+
+### Anything that changed from the original plan?
+
+`ServerConfig::builder()` is deprecated since rustls 0.23.49. We use
+`ServerConfig::builder_with_provider(aws_lc_rs::default_provider())` followed
+by `with_safe_default_protocol_versions()`.
+
+### What's next for TLS?
+
+mTLS: store trusted client CA certificates, verify client certificates, and
+implement `TlsTerminator` for `Mtls`.

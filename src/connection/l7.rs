@@ -2,10 +2,7 @@ use std::{
     convert::Infallible,
     io,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -30,28 +27,11 @@ use hyper_util::{
 
 use tokio::net::TcpListener;
 
+use super::ConnectionGuard;
 use crate::{
     pool::Pool,
     strategy::NodeSelector,
 };
-
-struct ActiveRequestGuard<'a> {
-    counter: &'a AtomicUsize,
-}
-
-impl<'a> ActiveRequestGuard<'a> {
-    fn new(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-
-        Self { counter }
-    }
-}
-
-impl Drop for ActiveRequestGuard<'_> {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 /// Why forwarding a request to the backend failed.
 enum ForwardError {
@@ -81,9 +61,7 @@ impl L7 {
 
             println!("New connection from {client_addr}");
 
-            // Update the pool's total accepted TCP connection count.
-            pool.total_connections.fetch_add(1, Ordering::Relaxed);
-
+            // total_connections is incremented per request by ConnectionGuard.
             let pool = Arc::clone(&pool);
             let client = client.clone();
 
@@ -138,10 +116,12 @@ impl L7 {
 
         println!("Selected backend: {backend_address}");
 
-        // 2. Track active request.
-        // It will automatically decrement when this handler exits.
-        let _active_guard =
-            ActiveRequestGuard::new(&backend.active_connections);
+        // 2. Track this request.
+        // active_connections is decremented automatically when this handler exits.
+        let _connection_guard = ConnectionGuard::new(
+            &pool.total_connections,
+            &backend.active_connections,
+        );
 
         // 3. Separate request metadata and body.
         let (mut parts, body) = request.into_parts();
@@ -221,7 +201,7 @@ impl L7 {
             }
         }
 
-        // _active_guard is dropped here.
+        // _connection_guard is dropped here.
         // active_connections is decremented automatically.
     }
 

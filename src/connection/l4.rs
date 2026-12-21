@@ -1,10 +1,7 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 
 use tokio::{
@@ -12,39 +9,11 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+use super::ConnectionGuard;
 use crate::{
     pool::Pool,
     strategy::NodeSelector,
 };
-
-/// Counts one TCP connection: increments the pool's cumulative
-/// `total_connections` and the backend's `active_connections` when created,
-/// and decrements `active_connections` when dropped.
-struct ConnectionGuard<'a> {
-    total_connections: &'a AtomicUsize,
-    active_connections: &'a AtomicUsize,
-}
-
-impl<'a> ConnectionGuard<'a> {
-    fn new(
-        total_connections: &'a AtomicUsize,
-        active_connections: &'a AtomicUsize,
-    ) -> Self {
-        total_connections.fetch_add(1, Ordering::Relaxed);
-        active_connections.fetch_add(1, Ordering::Relaxed);
-
-        Self {
-            total_connections,
-            active_connections,
-        }
-    }
-}
-
-impl Drop for ConnectionGuard<'_> {
-    fn drop(&mut self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 pub struct L4;
 

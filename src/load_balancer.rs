@@ -31,8 +31,12 @@ impl<S: NodeSelector + 'static> LoadBalancer<S> {
         address: SocketAddr,
     ) -> io::Result<()> {
         match &self.mode {
-            LBMode::Transport(_l4) => {
-                todo!("L4 listener not implemented yet");
+            LBMode::Transport(l4) => {
+                l4.listen(
+                    address,
+                    Arc::clone(&self.pool),
+                )
+                .await
             }
 
             LBMode::Application(l7) => {

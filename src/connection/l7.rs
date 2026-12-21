@@ -59,7 +59,6 @@ impl L7 {
         &self,
         address: SocketAddr,
         pool: Arc<Pool<S>>,
-        total_connections: Arc<AtomicUsize>,
     ) -> io::Result<()> {
         let listener = TcpListener::bind(address).await?;
 
@@ -73,8 +72,8 @@ impl L7 {
 
             println!("New connection from {client_addr}");
 
-            // Increment cumulative accepted TCP connections.
-            total_connections.fetch_add(1, Ordering::Relaxed);
+            // Update the pool's total accepted TCP connection count.
+            pool.total_connections.fetch_add(1, Ordering::Relaxed);
 
             let pool = Arc::clone(&pool);
             let client = client.clone();

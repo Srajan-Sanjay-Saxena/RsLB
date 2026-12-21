@@ -11,6 +11,7 @@ use crate::{
 pub struct Pool<S: NodeSelector> {
     pub nodes: Vec<Backend>,
     pub strategy: S,
+    pub total_connections: AtomicUsize,
 }
 
 impl<S: NodeSelector> Pool<S> {
@@ -18,6 +19,7 @@ impl<S: NodeSelector> Pool<S> {
         Self {
             nodes: Vec::new(),
             strategy,
+            total_connections: AtomicUsize::new(0),
         }
     }
 

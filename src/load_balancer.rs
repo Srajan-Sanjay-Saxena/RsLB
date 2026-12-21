@@ -1,10 +1,7 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::AtomicUsize,
-    },
+    sync::Arc,
 };
 
 use crate::{
@@ -15,7 +12,6 @@ use crate::{
 
 pub struct LoadBalancer<S: NodeSelector> {
     pub pool: Arc<Pool<S>>,
-    pub total_connections: Arc<AtomicUsize>,
     pub mode: LBMode,
 }
 
@@ -26,7 +22,6 @@ impl<S: NodeSelector + 'static> LoadBalancer<S> {
     ) -> Self {
         Self {
             pool: Arc::new(pool),
-            total_connections: Arc::new(AtomicUsize::new(0)),
             mode,
         }
     }
@@ -44,7 +39,6 @@ impl<S: NodeSelector + 'static> LoadBalancer<S> {
                 l7.listen(
                     address,
                     Arc::clone(&self.pool),
-                    Arc::clone(&self.total_connections),
                 )
                 .await
             }

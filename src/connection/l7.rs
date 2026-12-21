@@ -14,6 +14,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{
     body::Incoming,
     header::HOST,
+    http::request::Parts,
     server::conn::http1,
     service::service_fn,
     Request,
@@ -50,6 +51,14 @@ impl Drop for ActiveRequestGuard<'_> {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Why forwarding a request to the backend failed.
+enum ForwardError {
+    /// Connecting to the backend or sending the request failed.
+    BackendRequestFailed(hyper_util::client::legacy::Error),
+    /// The backend responded, but reading its body failed.
+    BackendResponseReadFailed(hyper::Error),
 }
 
 pub struct L7;
@@ -180,55 +189,78 @@ impl L7 {
             parts.headers.insert(HOST, host);
         }
 
-        // 6. Reconstruct request.
+        // 6. Forward request and map failures to HTTP errors.
+        match Self::forward_request(
+            parts,
+            request_body,
+            backend_address,
+            &client,
+        )
+        .await
+        {
+            Ok(response) => Ok(response),
+
+            Err(ForwardError::BackendRequestFailed(error)) => {
+                eprintln!(
+                    "Backend request failed ({backend_address}): {error}"
+                );
+
+                Ok(Self::error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Backend connection failed",
+                ))
+            }
+
+            Err(ForwardError::BackendResponseReadFailed(error)) => {
+                eprintln!("Failed to read backend response: {error}");
+
+                Ok(Self::error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Failed to read backend response",
+                ))
+            }
+        }
+
+        // _active_guard is dropped here.
+        // active_connections is decremented automatically.
+    }
+
+    /// Send the request to the backend and collect its response.
+    async fn forward_request(
+        parts: Parts,
+        request_body: Bytes,
+        backend_address: SocketAddr,
+        client: &Client<HttpConnector, Full<Bytes>>,
+    ) -> Result<Response<Full<Bytes>>, ForwardError> {
+        // Reconstruct request.
         let backend_request = Request::from_parts(
             parts,
             Full::new(request_body),
         );
 
-        // 7. Forward request.
-        let backend_response = match client.request(backend_request).await {
-            Ok(response) => response,
-            Err(error) => {
-                eprintln!(
-                    "Backend request failed ({backend_address}): {error}"
-                );
-
-                return Ok(Self::error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Backend connection failed",
-                ));
-            }
-        };
+        // Forward request.
+        let backend_response = client
+            .request(backend_request)
+            .await
+            .map_err(ForwardError::BackendRequestFailed)?;
 
         println!("Received response from {backend_address}");
 
-        // 8. Collect backend response body.
+        // Collect backend response body.
         let (response_parts, response_body) =
             backend_response.into_parts();
 
-        let response_body = match response_body.collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(error) => {
-                eprintln!("Failed to read backend response: {error}");
+        let response_body = response_body
+            .collect()
+            .await
+            .map_err(ForwardError::BackendResponseReadFailed)?
+            .to_bytes();
 
-                return Ok(Self::error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Failed to read backend response",
-                ));
-            }
-        };
-
-        // 9. Reconstruct response for client.
-        let response = Response::from_parts(
+        // Reconstruct response for client.
+        Ok(Response::from_parts(
             response_parts,
             Full::new(response_body),
-        );
-
-        Ok(response)
-
-        // _active_guard is dropped here.
-        // active_connections is decremented automatically.
+        ))
     }
 
     fn error_response(

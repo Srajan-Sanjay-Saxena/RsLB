@@ -5,19 +5,22 @@ use std::{
 
 use crate::{
     backend::Backend,
+    connection::LBMode,
     strategy::NodeSelector,
 };
 
 pub struct LoadBalancer<S: NodeSelector> {
     pub nodes: Vec<Backend>,
     pub strategy: S,
+    pub mode: LBMode,
 }
 
 impl<S: NodeSelector> LoadBalancer<S> {
-    pub fn new(strategy: S) -> Self {
+    pub fn new(strategy: S, mode: LBMode) -> Self {
         Self {
             nodes: Vec::new(),
             strategy,
+            mode,
         }
     }
 

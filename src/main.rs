@@ -1,12 +1,17 @@
 mod backend;
 mod strategy;
 mod load_balancer;
+mod connection;
 
+use connection::{LBMode, L7};
 use load_balancer::LoadBalancer;
 use strategy::RoundRobin;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut lb = LoadBalancer::new(RoundRobin::new());
+    let mut lb = LoadBalancer::new(
+        RoundRobin::new(),
+        LBMode::Application(L7),
+    );
 
     lb.add_nodes(vec![
         "127.0.0.1:9001".parse()?,

@@ -3,11 +3,19 @@ mod strategy;
 mod load_balancer;
 mod connection;
 
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+};
+
 use connection::{LBMode, L7};
 use load_balancer::LoadBalancer;
 use strategy::RoundRobin;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let address: SocketAddr = "127.0.0.1:8080".parse()?;
+
     let mut lb = LoadBalancer::new(
         RoundRobin::new(),
         LBMode::Application(L7),
@@ -19,11 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "127.0.0.1:9003".parse()?,
     ]);
 
-    for _ in 0..4 {
-        if let Some(backend) = lb.select_backend() {
-            println!("Selected backend: {}", backend.socket_address);
-        }
-    }
+    // Shared ownership begins here.
+    let lb = Arc::new(lb);
+
+    lb.listen(address).await?;
 
     Ok(())
 }

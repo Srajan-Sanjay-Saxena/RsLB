@@ -1,38 +1,39 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::backend::Backend;
 
-pub trait NodeSelector {
-    fn select_node(&mut self, nodes: &[Backend]) -> Option<usize>;
+pub trait NodeSelector: Send + Sync {
+    fn select_node(&self, nodes: &[Backend]) -> Option<usize>;
 }
 
 pub struct RoundRobin {
-    pub current_index: usize,
+    pub current_index: AtomicUsize,
 }
 
 impl RoundRobin {
     pub fn new() -> Self {
-        Self { current_index: 0 }
+        Self {
+            current_index: AtomicUsize::new(0),
+        }
     }
 }
 
 impl NodeSelector for RoundRobin {
-    fn select_node(&mut self, nodes: &[Backend]) -> Option<usize> {
+    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
         if nodes.is_empty() {
             return None;
         }
 
-        let index = self.current_index % nodes.len();
-        self.current_index += 1;
+        let index = self.current_index.fetch_add(1, Ordering::Relaxed);
 
-        Some(index)
+        Some(index % nodes.len())
     }
 }
 
 pub struct LeastConnection;
 
 impl NodeSelector for LeastConnection {
-    fn select_node(&mut self, nodes: &[Backend]) -> Option<usize> {
+    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
         nodes
             .iter()
             .enumerate()
@@ -45,8 +46,6 @@ impl NodeSelector for LeastConnection {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
     use super::*;
 
     fn nodes_with_connections(counts: &[usize]) -> Vec<Backend> {
@@ -62,7 +61,7 @@ mod tests {
 
     #[test]
     fn round_robin_cycles_in_order_and_wraps() {
-        let mut rr = RoundRobin::new();
+        let rr = RoundRobin::new();
         let nodes = nodes_with_connections(&[0, 0, 0]);
         let picked: Vec<_> = (0..7).map(|_| rr.select_node(&nodes).unwrap()).collect();
         assert_eq!(picked, vec![0, 1, 2, 0, 1, 2, 0]);
@@ -70,7 +69,7 @@ mod tests {
 
     #[test]
     fn round_robin_on_empty_selects_nothing() {
-        let mut rr = RoundRobin::new();
+        let rr = RoundRobin::new();
         assert!(rr.select_node(&[]).is_none());
     }
 

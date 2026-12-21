@@ -1,6 +1,9 @@
 use std::{
     net::SocketAddr,
-    sync::atomic::AtomicUsize,
+    sync::{
+        Arc,
+        atomic::AtomicUsize,
+    },
 };
 
 use crate::{
@@ -10,14 +13,16 @@ use crate::{
 };
 
 pub struct LoadBalancer<S: NodeSelector> {
+    pub total_connections: AtomicUsize,
     pub nodes: Vec<Backend>,
     pub strategy: S,
     pub mode: LBMode,
 }
 
-impl<S: NodeSelector> LoadBalancer<S> {
+impl<S: NodeSelector + 'static> LoadBalancer<S> {
     pub fn new(strategy: S, mode: LBMode) -> Self {
         Self {
+            total_connections: AtomicUsize::new(0),
             nodes: Vec::new(),
             strategy,
             mode,
@@ -33,9 +38,26 @@ impl<S: NodeSelector> LoadBalancer<S> {
         }
     }
 
-    pub fn select_backend(&mut self) -> Option<&Backend> {
+    // Common backend selection operation.
+    pub fn select_backend(&self) -> Option<&Backend> {
         let index = self.strategy.select_node(&self.nodes)?;
 
         self.nodes.get(index)
+    }
+
+    // Main entry point.
+    pub async fn listen(
+        self: Arc<Self>,
+        address: SocketAddr,
+    ) -> std::io::Result<()> {
+        match &self.mode {
+            LBMode::Transport(_l4) => {
+                todo!("L4 listener not implemented yet");
+            }
+
+            LBMode::Application(l7) => {
+                l7.listen(address, Arc::clone(&self)).await
+            }
+        }
     }
 }

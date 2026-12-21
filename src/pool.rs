@@ -1,12 +1,9 @@
 pub mod backend;
 pub mod strategy;
 
-use std::{
-    net::SocketAddr,
-    sync::atomic::AtomicUsize,
-};
+use std::sync::atomic::AtomicUsize;
 
-pub use backend::Backend;
+pub use backend::{Backend, BackendConfig};
 pub use strategy::{NodeSelector, RoundRobin};
 
 pub struct Pool<S: NodeSelector> {
@@ -24,22 +21,9 @@ impl<S: NodeSelector> Pool<S> {
         }
     }
 
-    /// Add backends that all have weight 1.
-    pub fn add_nodes(&mut self, addresses: Vec<SocketAddr>) {
-        self.add_weighted_nodes(
-            addresses.into_iter().map(|address| (address, 1)).collect(),
-        );
-    }
-
-    /// Add backends with an explicit weight each.
-    pub fn add_weighted_nodes(&mut self, nodes: Vec<(SocketAddr, i64)>) {
-        for (address, weight) in nodes {
-            self.nodes.push(Backend {
-                socket_address: address,
-                active_connections: AtomicUsize::new(0),
-                weight,
-            });
-        }
+    /// Add backends from their configs. A weight of 0 defaults to 1.
+    pub fn add_nodes(&mut self, configs: Vec<BackendConfig>) {
+        self.nodes.extend(configs.into_iter().map(Backend::new));
     }
 
     pub fn select_backend(&self) -> Option<&Backend> {

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use connection::{LBMode, L7};
 use load_balancer::LoadBalancer;
-use pool::{Pool, RoundRobin};
+use pool::{BackendConfig, Pool, RoundRobin};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,9 +15,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pool = Pool::new(RoundRobin::new());
 
     pool.add_nodes(vec![
-        "127.0.0.1:9001".parse()?,
-        "127.0.0.1:9002".parse()?,
-        "127.0.0.1:9003".parse()?,
+        BackendConfig { socket_address: "127.0.0.1:9001".parse()?, weight: 1 },
+        BackendConfig { socket_address: "127.0.0.1:9002".parse()?, weight: 1 },
+        BackendConfig { socket_address: "127.0.0.1:9003".parse()?, weight: 1 },
     ]);
 
     let lb = LoadBalancer::new(

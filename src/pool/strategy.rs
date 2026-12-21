@@ -96,17 +96,16 @@ impl NodeSelector for SmoothWeightedRoundRobin {
 
         // Lazy initialisation on the first call, or if the node count changed.
         if state.smooth_wrr_distribution.len() != nodes.len() {
-            state.total_weights = nodes.iter().map(|node| node.weight).sum();
+            state.total_weights = nodes
+                .iter()
+                .map(|node| i64::from(node.config.weight))
+                .sum();
             state.smooth_wrr_distribution = vec![0; nodes.len()];
-        }
-
-        if state.total_weights <= 0 {
-            return None;
         }
 
         // 1. Add each weight to its current value.
         for (current, node) in state.smooth_wrr_distribution.iter_mut().zip(nodes) {
-            *current += node.weight;
+            *current += i64::from(node.config.weight);
         }
 
         // 2. Pick the highest current value; the first one wins a tie.
@@ -142,27 +141,32 @@ impl NodeSelector for Random {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool::BackendConfig;
 
     fn nodes_with_connections(counts: &[usize]) -> Vec<Backend> {
         counts
             .iter()
             .enumerate()
-            .map(|(i, &count)| Backend {
-                socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
-                active_connections: AtomicUsize::new(count),
-                weight: 1,
+            .map(|(i, &count)| {
+                let backend = Backend::new(BackendConfig {
+                    socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
+                    weight: 1,
+                });
+                backend.active_connections.store(count, Ordering::Relaxed);
+                backend
             })
             .collect()
     }
 
-    fn nodes_with_weights(weights: &[i64]) -> Vec<Backend> {
+    fn nodes_with_weights(weights: &[u32]) -> Vec<Backend> {
         weights
             .iter()
             .enumerate()
-            .map(|(i, &weight)| Backend {
-                socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
-                active_connections: AtomicUsize::new(0),
-                weight,
+            .map(|(i, &weight)| {
+                Backend::new(BackendConfig {
+                    socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
+                    weight,
+                })
             })
             .collect()
     }
@@ -188,18 +192,22 @@ mod tests {
     }
 
     #[test]
-    fn smooth_wrr_never_picks_zero_weight() {
-        let swrr = SmoothWeightedRoundRobin::new();
-        let nodes = nodes_with_weights(&[2, 0, 1]);
-        for _ in 0..30 {
-            assert_ne!(swrr.select_node(&nodes), Some(1));
-        }
+    fn zero_weight_defaults_to_one() {
+        let nodes = nodes_with_weights(&[0, 4]);
+        assert_eq!(nodes[0].config.weight, 1);
+        assert_eq!(nodes[1].config.weight, 4);
     }
 
     #[test]
-    fn smooth_wrr_with_no_weight_or_no_nodes_selects_nothing() {
+    fn smooth_wrr_treats_zero_weight_as_one() {
         let swrr = SmoothWeightedRoundRobin::new();
-        assert!(swrr.select_node(&nodes_with_weights(&[0, 0])).is_none());
+        let nodes = nodes_with_weights(&[0, 0]);
+        let picked: Vec<_> = (0..4).map(|_| swrr.select_node(&nodes).unwrap()).collect();
+        assert_eq!(picked, vec![0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn smooth_wrr_on_empty_selects_nothing() {
         assert!(SmoothWeightedRoundRobin::new().select_node(&[]).is_none());
     }
 

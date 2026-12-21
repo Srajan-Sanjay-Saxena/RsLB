@@ -111,7 +111,7 @@ impl L7 {
             ));
         };
 
-        let backend_address = backend.socket_address;
+        let backend_address = backend.config.socket_address;
 
         println!("Selected backend: {backend_address}");
 

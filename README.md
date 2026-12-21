@@ -39,7 +39,7 @@ LoadBalancer<S>
 │   ├── Transport(L4)     not implemented
 │   └── Application(L7)   Hyper HTTP reverse proxy
 └── pool: Arc<Pool<S>>
-    ├── nodes: Vec<Backend>          address + active_connections
+    ├── nodes: Vec<Backend>          BackendConfig + active_connections
     ├── strategy: S: NodeSelector    RoundRobin or LeastConnection
     └── total_connections            accepted client connections
 ```
@@ -73,7 +73,7 @@ LoadBalancer<S>
 | `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
 | `src/connection/l7.rs`     | `L7`: Hyper server and HTTP request forwarding.       |
 | `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
-| `src/pool/backend.rs`      | `Backend`: address, active connections, weight.       |
+| `src/pool/backend.rs`      | `BackendConfig` (address, weight) and `Backend`.      |
 | `src/pool/strategy.rs`     | `NodeSelector` and all strategies.                    |
 
 ## Known limitations

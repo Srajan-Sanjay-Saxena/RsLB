@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 
 use super::Backend;
 
@@ -44,6 +47,82 @@ impl NodeSelector for LeastConnection {
     }
 }
 
+/// Smooth weighted round-robin (the algorithm nginx uses).
+///
+/// Each backend gets traffic in proportion to its weight, and picks for a
+/// heavy backend are spread out, not sent in a burst. With weights 5, 1, 1
+/// the order is A A B A C A A.
+///
+/// Per selection:
+/// 1. Add each backend's weight to its current value.
+/// 2. Pick the backend with the highest current value (first one on a tie).
+/// 3. Subtract the total weight from the picked backend's current value.
+pub struct SmoothWeightedRoundRobin {
+    pub state: Mutex<SmoothWrrState>,
+}
+
+/// Both fields are initialised on the first selection, when the nodes are
+/// known, and change on every selection, so they sit behind one Mutex.
+pub struct SmoothWrrState {
+    pub total_weights: i64,
+    pub smooth_wrr_distribution: Vec<i64>,
+}
+
+impl SmoothWeightedRoundRobin {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(SmoothWrrState {
+                total_weights: 0,
+                smooth_wrr_distribution: Vec::new(),
+            }),
+        }
+    }
+}
+
+impl NodeSelector for SmoothWeightedRoundRobin {
+    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
+        if nodes.is_empty() {
+            return None;
+        }
+
+        // A panic while holding the lock can't leave this state invalid,
+        // so recover from poisoning and keep serving.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Lazy initialisation on the first call, or if the node count changed.
+        if state.smooth_wrr_distribution.len() != nodes.len() {
+            state.total_weights = nodes.iter().map(|node| node.weight).sum();
+            state.smooth_wrr_distribution = vec![0; nodes.len()];
+        }
+
+        if state.total_weights <= 0 {
+            return None;
+        }
+
+        // 1. Add each weight to its current value.
+        for (current, node) in state.smooth_wrr_distribution.iter_mut().zip(nodes) {
+            *current += node.weight;
+        }
+
+        // 2. Pick the highest current value; the first one wins a tie.
+        let mut selected = 0;
+        for (index, &current) in state.smooth_wrr_distribution.iter().enumerate() {
+            if current > state.smooth_wrr_distribution[selected] {
+                selected = index;
+            }
+        }
+
+        // 3. Subtract the total weight from the selected backend.
+        let total_weights = state.total_weights;
+        state.smooth_wrr_distribution[selected] -= total_weights;
+
+        Some(selected)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,8 +134,66 @@ mod tests {
             .map(|(i, &count)| Backend {
                 socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
                 active_connections: AtomicUsize::new(count),
+                weight: 1,
             })
             .collect()
+    }
+
+    fn nodes_with_weights(weights: &[i64]) -> Vec<Backend> {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(i, &weight)| Backend {
+                socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
+                active_connections: AtomicUsize::new(0),
+                weight,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn smooth_wrr_spreads_picks_like_nginx() {
+        let swrr = SmoothWeightedRoundRobin::new();
+        let nodes = nodes_with_weights(&[5, 1, 1]);
+        let picked: Vec<_> = (0..7).map(|_| swrr.select_node(&nodes).unwrap()).collect();
+        // A A B A C A A
+        assert_eq!(picked, vec![0, 0, 1, 0, 2, 0, 0]);
+    }
+
+    #[test]
+    fn smooth_wrr_matches_weights_over_many_rounds() {
+        let swrr = SmoothWeightedRoundRobin::new();
+        let nodes = nodes_with_weights(&[3, 2, 1]);
+        let mut counts = [0; 3];
+        for _ in 0..600 {
+            counts[swrr.select_node(&nodes).unwrap()] += 1;
+        }
+        assert_eq!(counts, [300, 200, 100]);
+    }
+
+    #[test]
+    fn smooth_wrr_never_picks_zero_weight() {
+        let swrr = SmoothWeightedRoundRobin::new();
+        let nodes = nodes_with_weights(&[2, 0, 1]);
+        for _ in 0..30 {
+            assert_ne!(swrr.select_node(&nodes), Some(1));
+        }
+    }
+
+    #[test]
+    fn smooth_wrr_with_no_weight_or_no_nodes_selects_nothing() {
+        let swrr = SmoothWeightedRoundRobin::new();
+        assert!(swrr.select_node(&nodes_with_weights(&[0, 0])).is_none());
+        assert!(SmoothWeightedRoundRobin::new().select_node(&[]).is_none());
+    }
+
+    #[test]
+    fn smooth_wrr_reinitialises_when_node_count_changes() {
+        let swrr = SmoothWeightedRoundRobin::new();
+        swrr.select_node(&nodes_with_weights(&[1, 1]));
+        let nodes = nodes_with_weights(&[5, 1, 1]);
+        let picked: Vec<_> = (0..7).map(|_| swrr.select_node(&nodes).unwrap()).collect();
+        assert_eq!(picked, vec![0, 0, 1, 0, 2, 0, 0]);
     }
 
     #[test]

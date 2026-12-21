@@ -24,11 +24,20 @@ impl<S: NodeSelector> Pool<S> {
         }
     }
 
+    /// Add backends that all have weight 1.
     pub fn add_nodes(&mut self, addresses: Vec<SocketAddr>) {
-        for address in addresses {
+        self.add_weighted_nodes(
+            addresses.into_iter().map(|address| (address, 1)).collect(),
+        );
+    }
+
+    /// Add backends with an explicit weight each.
+    pub fn add_weighted_nodes(&mut self, nodes: Vec<(SocketAddr, i64)>) {
+        for (address, weight) in nodes {
             self.nodes.push(Backend {
                 socket_address: address,
                 active_connections: AtomicUsize::new(0),
+                weight,
             });
         }
     }

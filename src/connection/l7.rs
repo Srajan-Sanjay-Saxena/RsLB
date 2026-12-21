@@ -2,7 +2,10 @@ use std::{
     convert::Infallible,
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use bytes::Bytes;
@@ -21,7 +24,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 use crate::{
-    load_balancer::LoadBalancer,
+    pool::Pool,
     strategy::NodeSelector,
 };
 
@@ -31,7 +34,8 @@ impl L7 {
     pub async fn listen<S: NodeSelector + 'static>(
         &self,
         address: SocketAddr,
-        lb: Arc<LoadBalancer<S>>,
+        pool: Arc<Pool<S>>,
+        total_connections: Arc<AtomicUsize>,
     ) -> io::Result<()> {
         let listener = TcpListener::bind(address).await?;
 
@@ -42,13 +46,10 @@ impl L7 {
 
             println!("New connection from {client_addr}");
 
-            lb.total_connections.fetch_add(
-                1,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            total_connections.fetch_add(1, Ordering::Relaxed);
 
             // Give this connection task its own Arc handle.
-            let lb = Arc::clone(&lb);
+            let pool = Arc::clone(&pool);
 
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
@@ -58,10 +59,10 @@ impl L7 {
                         io,
                         service_fn(move |request| {
                             // Give this request handler an Arc handle.
-                            let lb = Arc::clone(&lb);
+                            let pool = Arc::clone(&pool);
 
                             async move {
-                                Self::handle_request(request, lb).await
+                                Self::handle_request(request, pool).await
                             }
                         }),
                     );
@@ -75,7 +76,7 @@ impl L7 {
 
     async fn handle_request<S: NodeSelector + 'static>(
         request: Request<Incoming>,
-        lb: Arc<LoadBalancer<S>>,
+        pool: Arc<Pool<S>>,
     ) -> Result<Response<Full<Bytes>>, Infallible> {
         println!(
             "Received request: {} {}",
@@ -83,8 +84,8 @@ impl L7 {
             request.uri()
         );
 
-        // Ask LoadBalancer to select a backend.
-        let backend = lb.select_backend();
+        // Ask the pool to select a backend.
+        let backend = pool.select_backend();
 
         match backend {
             Some(backend) => {

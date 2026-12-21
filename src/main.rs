@@ -1,5 +1,3 @@
-mod backend;
-mod strategy;
 mod pool;
 mod load_balancer;
 mod connection;
@@ -8,8 +6,7 @@ use std::net::SocketAddr;
 
 use connection::{LBMode, L7};
 use load_balancer::LoadBalancer;
-use pool::Pool;
-use strategy::RoundRobin;
+use pool::{Pool, RoundRobin};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

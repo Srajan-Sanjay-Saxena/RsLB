@@ -6,8 +6,7 @@ use std::{
 
 use crate::{
     connection::LBMode,
-    pool::Pool,
-    strategy::NodeSelector,
+    pool::{NodeSelector, Pool},
 };
 
 pub struct LoadBalancer<S: NodeSelector> {

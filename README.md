@@ -66,13 +66,13 @@ LoadBalancer<S>
 | File                       | Responsibility                                        |
 | -------------------------- | ----------------------------------------------------- |
 | `src/main.rs`              | Build the pool and load balancer, start listening.    |
-| `src/backend.rs`           | `Backend`: address and active request count.          |
-| `src/strategy.rs`          | `NodeSelector`, `RoundRobin`, `LeastConnection`.      |
-| `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
 | `src/load_balancer.rs`     | `LoadBalancer<S>`: dispatches to the selected mode.   |
-| `src/connection/mod.rs`    | `LBMode` enum.                                        |
-| `src/connection/l4.rs`     | `L4` placeholder.                                     |
-| `src/connection/l7.rs`     | `L7`: Hyper server, request forwarding, guard.        |
+| `src/connection.rs`        | `LBMode` enum and the shared `ConnectionGuard`.       |
+| `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
+| `src/connection/l7.rs`     | `L7`: Hyper server and HTTP request forwarding.       |
+| `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
+| `src/pool/backend.rs`      | `Backend`: address and active connection count.       |
+| `src/pool/strategy.rs`     | `NodeSelector`, `RoundRobin`, `LeastConnection`.      |
 
 ## Known limitations
 

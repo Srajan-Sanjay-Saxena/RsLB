@@ -29,8 +29,7 @@ use tokio::net::TcpListener;
 
 use super::ConnectionGuard;
 use crate::{
-    pool::Pool,
-    strategy::NodeSelector,
+    pool::{NodeSelector, Pool},
 };
 
 /// Why forwarding a request to the backend failed.

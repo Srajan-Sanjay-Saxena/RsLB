@@ -11,8 +11,7 @@ use tokio::{
 
 use super::ConnectionGuard;
 use crate::{
-    pool::Pool,
-    strategy::NodeSelector,
+    pool::{NodeSelector, Pool},
 };
 
 pub struct L4;

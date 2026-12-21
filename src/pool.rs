@@ -1,12 +1,13 @@
+pub mod backend;
+pub mod strategy;
+
 use std::{
     net::SocketAddr,
     sync::atomic::AtomicUsize,
 };
 
-use crate::{
-    backend::Backend,
-    strategy::NodeSelector,
-};
+pub use backend::Backend;
+pub use strategy::{NodeSelector, RoundRobin};
 
 pub struct Pool<S: NodeSelector> {
     pub nodes: Vec<Backend>,

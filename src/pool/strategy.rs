@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::backend::Backend;
+use super::Backend;
 
 pub trait NodeSelector: Send + Sync {
     fn select_node(&self, nodes: &[Backend]) -> Option<usize>;

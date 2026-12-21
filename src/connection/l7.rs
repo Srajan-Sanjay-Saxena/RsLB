@@ -25,11 +25,15 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+};
 
-use super::ConnectionGuard;
+use super::{ConnectionGuard, FrontendMode, Http};
 use crate::{
     pool::{NodeSelector, Pool},
+    tls::TlsTerminator,
 };
 
 /// Why forwarding a request to the backend failed.
@@ -40,23 +44,65 @@ enum ForwardError {
     BackendResponseReadFailed(hyper::Error),
 }
 
-pub struct L7;
+pub struct L7 {
+    pub frontend_mode: FrontendMode,
+}
+
+impl Default for L7 {
+    fn default() -> Self {
+        Self {
+            frontend_mode: FrontendMode::Http(Http),
+        }
+    }
+}
 
 impl L7 {
-    pub async fn listen<S: NodeSelector + 'static>(
+    /// Plain HTTP frontend.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_frontend_mode(
+        frontend_mode: FrontendMode,
+    ) -> Self {
+        Self { frontend_mode }
+    }
+
+    pub async fn listen<S>(
         &self,
         address: SocketAddr,
         pool: Arc<Pool<S>>,
-    ) -> io::Result<()> {
+    ) -> io::Result<()>
+    where
+        S: NodeSelector + 'static,
+    {
+        // Build the TLS acceptor once, before accepting connections.
+        let tls_acceptor = match &self.frontend_mode {
+            FrontendMode::Http(_) => None,
+
+            FrontendMode::Https(tls) => {
+                tls.build()?;
+                Some(tls.get_acceptor()?)
+            }
+
+            FrontendMode::MutualTls(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "mTLS is not implemented yet",
+                ));
+            }
+        };
+
         let listener = TcpListener::bind(address).await?;
 
-        println!("L7 Load Balancer listening on {address}");
+        let scheme = if tls_acceptor.is_some() { "https" } else { "http" };
+        println!("L7 Load Balancer listening on {scheme}://{address}");
 
         let client: Client<HttpConnector, Full<Bytes>> =
             Client::builder(TokioExecutor::new()).build_http();
 
         loop {
-            let (stream, client_addr) = listener.accept().await?;
+            let (client_stream, client_addr) = listener.accept().await?;
 
             println!("New connection from {client_addr}");
 
@@ -64,31 +110,81 @@ impl L7 {
             let pool = Arc::clone(&pool);
             let client = client.clone();
 
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
+            if let Some(acceptor) = &tls_acceptor {
+                // HTTPS mode: handshake first, then serve HTTP over TLS.
+                // The acceptor was built once; cloning it is cheap.
+                let acceptor = acceptor.clone();
 
-                let connection = http1::Builder::new()
-                    .serve_connection(
-                        io,
-                        service_fn(move |request| {
-                            let pool = Arc::clone(&pool);
-                            let client = client.clone();
+                tokio::spawn(async move {
+                    let tls_stream = match acceptor
+                        .accept(client_stream)
+                        .await
+                    {
+                        Ok(stream) => stream,
 
-                            async move {
-                                Self::handle_request(
-                                    request,
-                                    pool,
-                                    client,
-                                )
-                                .await
-                            }
-                        }),
-                    );
+                        Err(error) => {
+                            eprintln!(
+                                "TLS handshake failed ({client_addr}): {error}"
+                            );
+                            return;
+                        }
+                    };
 
-                if let Err(error) = connection.await {
-                    eprintln!("HTTP connection error: {error}");
+                    Self::serve_http_connection(
+                        tls_stream,
+                        pool,
+                        client,
+                    )
+                    .await;
+                });
+            } else {
+                // Plain HTTP mode.
+                tokio::spawn(async move {
+                    Self::serve_http_connection(
+                        client_stream,
+                        pool,
+                        client,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    /// Serve HTTP/1 on any byte stream: a plain TcpStream or a TlsStream.
+    async fn serve_http_connection<I, S>(
+        stream: I,
+        pool: Arc<Pool<S>>,
+        client: Client<HttpConnector, Full<Bytes>>,
+    )
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        S: NodeSelector + 'static,
+    {
+        let io = TokioIo::new(stream);
+
+        let service = service_fn(
+            move |request: Request<Incoming>| {
+                let pool = Arc::clone(&pool);
+                let client = client.clone();
+
+                async move {
+                    Self::handle_request(
+                        request,
+                        pool,
+                        client,
+                    )
+                    .await
                 }
-            });
+            },
+        );
+
+        if let Err(error) =
+            http1::Builder::new()
+                .serve_connection(io, service)
+                .await
+        {
+            eprintln!("HTTP connection error: {error}");
         }
     }
 

@@ -6,9 +6,21 @@ pub mod l7;
 pub use l4::L4;
 pub use l7::L7;
 
+use crate::tls::{Mtls, Tls};
+
 pub enum LBMode {
     Transport(L4),
     Application(L7),
+}
+
+/// Plain HTTP frontend: no TLS configuration to build.
+pub struct Http;
+
+/// How L7 talks to clients.
+pub enum FrontendMode {
+    Http(Http),
+    Https(Tls),
+    MutualTls(Mtls),
 }
 
 /// RAII guard for one unit of work assigned to a backend: a TCP connection

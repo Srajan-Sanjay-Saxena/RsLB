@@ -1,6 +1,7 @@
 mod pool;
 mod load_balancer;
 mod connection;
+mod tls;
 
 use std::net::SocketAddr;
 
@@ -22,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let lb = LoadBalancer::new(
         pool,
-        LBMode::Application(L7),
+        LBMode::Application(L7::new()),
     );
 
     lb.listen(address).await?;

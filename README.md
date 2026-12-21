@@ -2,10 +2,12 @@
 
 A load balancer written in Rust, built up step by step.
 
-The current version is an **HTTP (Layer 7) reverse proxy**. It accepts client
-connections with Hyper, picks a backend for every HTTP request, forwards the
-request and returns the backend's response. Layer 4 (raw TCP) mode exists as a
-placeholder and is not implemented yet.
+It runs in one of two modes:
+
+- **L4 (Transport):** forwards raw TCP bytes to a backend chosen per connection.
+- **L7 (Application):** an HTTP reverse proxy built on Hyper. It picks a
+  backend for every HTTP request, and can terminate TLS (HTTPS) in front of
+  plain-HTTP backends.
 
 ## Build & run
 
@@ -31,6 +33,36 @@ curl http://127.0.0.1:8080/
 
 The listen address and backend addresses are set in `src/main.rs`.
 
+## HTTPS (TLS termination)
+
+Generate a local certificate. `certs/` is gitignored, so the key is never
+committed:
+
+```sh
+mkdir -p certs
+openssl req -x509 -newkey rsa:2048 \
+  -keyout certs/key.pem -out certs/cert.pem \
+  -days 365 -nodes -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+```
+
+Then build L7 with an HTTPS frontend in `src/main.rs`:
+
+```rust
+let tls = Tls::new("certs/cert.pem", "certs/key.pem")?;
+let l7 = L7::with_frontend_mode(FrontendMode::Https(tls));
+let lb = LoadBalancer::new(pool, LBMode::Application(l7));
+lb.listen("127.0.0.1:8443".parse()?).await?;
+```
+
+```sh
+curl --cacert certs/cert.pem https://localhost:8443/
+```
+
+The TLS acceptor is built once at startup and cloned (cheaply) into every
+connection task. Backends still receive plain HTTP. mTLS (`FrontendMode::MutualTls`)
+is reserved and returns an error for now.
+
 ## Architecture
 
 ```
@@ -38,6 +70,7 @@ LoadBalancer<S>
 ├── mode: LBMode
 │   ├── Transport(L4)     not implemented
 │   └── Application(L7)   Hyper HTTP reverse proxy
+│         └── frontend_mode: Http | Https(Tls) | MutualTls(Mtls)
 └── pool: Arc<Pool<S>>
     ├── nodes: Vec<Backend>          BackendConfig + active_connections
     ├── strategy: S: NodeSelector    RoundRobin or LeastConnection
@@ -69,12 +102,17 @@ LoadBalancer<S>
 | -------------------------- | ----------------------------------------------------- |
 | `src/main.rs`              | Build the pool and load balancer, start listening.    |
 | `src/load_balancer.rs`     | `LoadBalancer<S>`: dispatches to the selected mode.   |
-| `src/connection.rs`        | `LBMode` enum and the shared `ConnectionGuard`.       |
+| `src/connection.rs`        | `LBMode`, `FrontendMode`, shared `ConnectionGuard`.   |
 | `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
-| `src/connection/l7.rs`     | `L7`: Hyper server and HTTP request forwarding.       |
+| `src/connection/l7.rs`     | `L7`: HTTP/HTTPS server and request forwarding.       |
 | `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
 | `src/pool/backend.rs`      | `BackendConfig` (address, weight) and `Backend`.      |
 | `src/pool/strategy.rs`     | `NodeSelector` and all strategies.                    |
+| `src/tls.rs`               | Declares the TLS modules.                             |
+| `src/tls/credentials.rs`   | `Credentials`: certificate chain and private key.     |
+| `src/tls/terminator.rs`    | `TlsTerminator` trait: build an acceptor.             |
+| `src/tls/tls.rs`           | `Tls`: loads PEM files, builds the `TlsAcceptor`.     |
+| `src/tls/mtls.rs`          | `Mtls` placeholder.                                   |
 
 ## Known limitations
 
@@ -86,9 +124,10 @@ LoadBalancer<S>
 
 - [x] Round-robin, least-connections, smooth weighted round-robin and random strategies
 - [x] L7 HTTP forwarding
-- [ ] L4 TCP forwarding
+- [x] L4 TCP forwarding
 - [ ] Streaming bodies
 - [ ] Hop-by-hop header handling and timeouts
 - [ ] Active health checks
 - [ ] Metrics
-- [ ] TLS termination
+- [x] TLS termination (HTTPS) in L7
+- [ ] mTLS

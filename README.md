@@ -60,6 +60,8 @@ LoadBalancer<S>
 | ----------------- | -------------------------------------------------------------- |
 | `RoundRobin`      | Backends in order, wrapping around. Used by `main.rs`.         |
 | `LeastConnection` | The backend with the fewest active requests; ties go first.    |
+| `SmoothWeightedRoundRobin` | In proportion to each backend's weight, spread out (nginx's algorithm). |
+| `Random`          | A uniformly random backend.                                    |
 
 ## Project layout
 
@@ -71,8 +73,8 @@ LoadBalancer<S>
 | `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
 | `src/connection/l7.rs`     | `L7`: Hyper server and HTTP request forwarding.       |
 | `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
-| `src/pool/backend.rs`      | `Backend`: address and active connection count.       |
-| `src/pool/strategy.rs`     | `NodeSelector`, `RoundRobin`, `LeastConnection`.      |
+| `src/pool/backend.rs`      | `Backend`: address, active connections, weight.       |
+| `src/pool/strategy.rs`     | `NodeSelector` and all strategies.                    |
 
 ## Known limitations
 
@@ -82,7 +84,7 @@ LoadBalancer<S>
 
 ## Roadmap
 
-- [x] Round-robin and least-connections strategies
+- [x] Round-robin, least-connections, smooth weighted round-robin and random strategies
 - [x] L7 HTTP forwarding
 - [ ] L4 TCP forwarding
 - [ ] Streaming bodies

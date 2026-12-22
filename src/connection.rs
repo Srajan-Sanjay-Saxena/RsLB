@@ -16,8 +16,13 @@ pub enum LBMode {
 /// Plain HTTP frontend: no TLS configuration to build.
 pub struct Http;
 
-/// How L7 talks to clients.
-pub enum FrontendMode {
+/// How L7 secures traffic.
+///
+/// - `Http`: plain HTTP from clients and to backends.
+/// - `Https`: terminate TLS from clients, plain HTTP to backends.
+/// - `MutualTls`: terminate TLS from clients, mutual TLS to backends
+///   (`Mtls` is implemented; L7 doesn't use it yet).
+pub enum ConnectionMode {
     Http(Http),
     Https(Tls),
     MutualTls(Mtls),

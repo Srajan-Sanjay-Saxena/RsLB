@@ -5,10 +5,10 @@ use std::sync::{
 
 use rand::RngExt;
 
-use super::Backend;
+use super::Node;
 
 pub trait NodeSelector: Send + Sync {
-    fn select_node(&self, nodes: &[Backend]) -> Option<usize>;
+    fn select_node(&self, nodes: &[Node]) -> Option<usize>;
 }
 
 pub struct RoundRobin {
@@ -24,7 +24,7 @@ impl RoundRobin {
 }
 
 impl NodeSelector for RoundRobin {
-    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
+    fn select_node(&self, nodes: &[Node]) -> Option<usize> {
         if nodes.is_empty() {
             return None;
         }
@@ -38,7 +38,7 @@ impl NodeSelector for RoundRobin {
 pub struct LeastConnection;
 
 impl NodeSelector for LeastConnection {
-    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
+    fn select_node(&self, nodes: &[Node]) -> Option<usize> {
         nodes
             .iter()
             .enumerate()
@@ -82,7 +82,7 @@ impl SmoothWeightedRoundRobin {
 }
 
 impl NodeSelector for SmoothWeightedRoundRobin {
-    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
+    fn select_node(&self, nodes: &[Node]) -> Option<usize> {
         if nodes.is_empty() {
             return None;
         }
@@ -128,7 +128,7 @@ impl NodeSelector for SmoothWeightedRoundRobin {
 pub struct Random;
 
 impl NodeSelector for Random {
-    fn select_node(&self, nodes: &[Backend]) -> Option<usize> {
+    fn select_node(&self, nodes: &[Node]) -> Option<usize> {
         if nodes.is_empty() {
             return None;
         }
@@ -141,14 +141,14 @@ impl NodeSelector for Random {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pool::BackendConfig;
+    use crate::pool::NodeConfig;
 
-    fn nodes_with_connections(counts: &[usize]) -> Vec<Backend> {
+    fn nodes_with_connections(counts: &[usize]) -> Vec<Node> {
         counts
             .iter()
             .enumerate()
             .map(|(i, &count)| {
-                let backend = Backend::new(BackendConfig {
+                let backend = Node::new(NodeConfig {
                     socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
                     weight: 1,
                 });
@@ -158,12 +158,12 @@ mod tests {
             .collect()
     }
 
-    fn nodes_with_weights(weights: &[u32]) -> Vec<Backend> {
+    fn nodes_with_weights(weights: &[u32]) -> Vec<Node> {
         weights
             .iter()
             .enumerate()
             .map(|(i, &weight)| {
-                Backend::new(BackendConfig {
+                Node::new(NodeConfig {
                     socket_address: format!("127.0.0.1:{}", 9000 + i).parse().unwrap(),
                     weight,
                 })

@@ -30,10 +30,10 @@ use tokio::{
     net::TcpListener,
 };
 
-use super::{ConnectionGuard, FrontendMode, Http};
+use super::{ConnectionGuard, ConnectionMode, Http};
 use crate::{
     pool::{NodeSelector, Pool},
-    tls::TlsTerminator,
+    tls::TlsSetup,
 };
 
 /// Why forwarding a request to the backend failed.
@@ -45,13 +45,13 @@ enum ForwardError {
 }
 
 pub struct L7 {
-    pub frontend_mode: FrontendMode,
+    pub conn_mode: ConnectionMode,
 }
 
 impl Default for L7 {
     fn default() -> Self {
         Self {
-            frontend_mode: FrontendMode::Http(Http),
+            conn_mode: ConnectionMode::Http(Http),
         }
     }
 }
@@ -62,10 +62,10 @@ impl L7 {
         Self::default()
     }
 
-    pub fn with_frontend_mode(
-        frontend_mode: FrontendMode,
+    pub fn with_conn_mode(
+        conn_mode: ConnectionMode,
     ) -> Self {
-        Self { frontend_mode }
+        Self { conn_mode }
     }
 
     pub async fn listen<S>(
@@ -77,18 +77,21 @@ impl L7 {
         S: NodeSelector + 'static,
     {
         // Build the TLS acceptor once, before accepting connections.
-        let tls_acceptor = match &self.frontend_mode {
-            FrontendMode::Http(_) => None,
+        let tls_acceptor = match &self.conn_mode {
+            ConnectionMode::Http(_) => None,
 
-            FrontendMode::Https(tls) => {
+            ConnectionMode::Https(tls) => {
                 tls.build()?;
                 Some(tls.get_acceptor()?)
             }
 
-            FrontendMode::MutualTls(_) => {
+            ConnectionMode::MutualTls(_) => {
+                // TODO: wire Mtls into L7: terminate client TLS with
+                // mtls.build()/get_acceptor(), and connect to backends with
+                // mtls.client_config().
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "mTLS is not implemented yet",
+                    "mTLS is not wired into L7 yet",
                 ));
             }
         };

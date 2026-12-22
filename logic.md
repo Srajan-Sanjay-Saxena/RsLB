@@ -72,7 +72,7 @@ in one `Mutex<SmoothWrrState>`. The lock is held only for a few additions.
 ### Why is weight a `u32`, and what does 0 mean?
 
 A negative weight makes no sense, so `u32`. A weight of 0 defaults to 1 in
-`Backend::new`. That is the only place a `BackendConfig` becomes a `Backend`,
+`Node::new`. That is the only place a `NodeConfig` becomes a `Node`,
 so every backend in the pool has a weight of at least 1.
 
 ### How does the random strategy stay in bounds?
@@ -131,19 +131,19 @@ because the modes only need the pool.
 In `Pool`. It describes the traffic the pool distributes, and keeping it there
 means the modes don't need an extra argument. They update it through the pool.
 
-### When do you need an `Arc` on an inner field too, like `Vec<Arc<Backend>>`?
+### When do you need an `Arc` on an inner field too, like `Vec<Arc<Node>>`?
 
 When something must keep using an item after it has been removed from its
 container. Example: once health checks can remove a backend at runtime, the
-list sits behind a lock. A connection that holds `&Backend` into that list must
+list sits behind a lock. A connection that holds `&Node` into that list must
 keep the read lock for the whole connection, which blocks the health checker
-forever. With `Arc<Backend>`, the connection clones the `Arc`, drops the lock
+forever. With `Arc<Node>`, the connection clones the `Arc`, drops the lock
 immediately, and the backend stays alive until its last connection finishes.
 
 Other cases: the same backend in several route groups that must share one
 counter, a hot reload that must keep counters, a task that needs just one
 backend. Today the backend list never changes after startup, so
-`Vec<Backend>` is enough.
+`Vec<Node>` is enough.
 
 ---
 
@@ -290,12 +290,27 @@ A certificate chain can hold several certificates: the server certificate, then
 intermediate CA certificates. The server sends the chain during the handshake.
 The private key is kept separately and never sent.
 
-### Why a `TlsTerminator` trait with only `build()`?
+### Why are the root CAs in `Credentials` too?
 
-The trait only defines the building step. How certificates are loaded and how
-the configuration is built belongs to each implementation. `Tls` builds a
-config with no client authentication. `Mtls` will build one that verifies
-client certificates, behind the same trait.
+`Credentials` holds everything loaded from PEM files: `cert_chain` and
+`private_key` (who rslb is) and `root_ca_certificates` (whom rslb trusts).
+Keeping all three together lets `Mtls` be just `{ creds, client_config }`. The
+cost is that it mixes identity with trust: `Tls` doesn't verify clients, so its
+`root_ca_certificates` is always empty. `load_credentials` takes the CA path as
+an `Option`: `Tls` passes `None`, `Mtls` passes the backend CA.
+
+### Why a `TlsSetup` trait (first called `TlsTerminator`)?
+
+Both `Tls` and `Mtls` read a certificate chain and private key from PEM files
+and keep them as `Credentials`, so loading is a provided method on the trait
+(`load_credentials`, which also loads the root CAs). Building the rustls
+configuration differs, so each type implements `build()`: `Tls` builds a
+`ServerConfig` for clients, and `Mtls` will build a `ClientConfig` for
+connecting to backends.
+
+It was first called `TlsTerminator`. That name stopped fitting once `Mtls`
+became rslb's TLS *client* towards backends, which starts TLS and doesn't
+terminate it. `TlsSetup` covers both sides.
 
 ### Why `RwLock<Option<TlsAcceptor>>`?
 
@@ -303,6 +318,41 @@ The acceptor starts as `None` and becomes `Some` after `build()`. The write
 lock protects that one-time initialisation. A second `build()` returns
 `AlreadyExists`. The read lock protects access in `get_acceptor()`, which
 clones the acceptor and releases the lock before the handshake runs.
+
+### What does "lock poisoned" mean?
+
+A lock is poisoned when a thread panics while holding it. It's how Rust warns
+that the data behind the lock may have been left half-updated. It does not
+mean the write lock is currently held:
+
+| Situation | What `.read()` does |
+| --- | --- |
+| A writer is holding the write lock right now | Waits until the writer drops it, then returns `Ok(guard)`. No error. |
+| A writer panicked while holding the write lock (poisoned) | Returns `Err(PoisonError)` right away. The lock is free, but marked as "data may be half-updated". |
+
+So a held lock means you wait, and a poisoned lock means a past panic. For an
+`RwLock`, only a panic while holding the write guard poisons it; a reader can't
+change the data.
+
+`get_acceptor()` turns the `PoisonError` into an `io::Error` so `listen()`
+fails with a readable error instead of panicking on `.unwrap()`. In practice it
+can't happen here: nothing that can panic runs while `build()` holds the write
+guard, and the `Option` is either `None` or `Some(acceptor)`, never
+half-written. Two simpler options if we want them later:
+
+- Ignore poisoning, as `SmoothWeightedRoundRobin` does:
+  `lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())`.
+- Use `std::sync::OnceLock<TlsAcceptor>`, which is built for "set once, then
+  read" and never poisons.
+
+### Why is `get_acceptor` a required method on `TlsSetup`?
+
+Callers get the acceptor through the trait, the same way for every TLS type. It
+can't be a provided (default) method, because a default method can't read a
+struct's fields: the trait doesn't know `Tls` has an `acceptor` field. Making
+it provided would need an extra required accessor such as
+`fn acceptor(&self) -> &RwLock<Option<TlsAcceptor>>`, which isn't worth it with
+one implementation. So each type writes its own `get_acceptor`.
 
 ### Why `clone_key()` and why clone the acceptor?
 
@@ -328,4 +378,4 @@ by `with_safe_default_protocol_versions()`.
 ### What's next for TLS?
 
 mTLS: store trusted client CA certificates, verify client certificates, and
-implement `TlsTerminator` for `Mtls`.
+implement `TlsSetup` for `Mtls`.

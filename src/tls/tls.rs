@@ -1,15 +1,11 @@
-use std::{
-    fs::File,
-    io::{self, BufReader},
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
-use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use crate::tls::{
     credentials::Credentials,
-    terminator::TlsTerminator,
+    error::TlsError,
+    setup::TlsSetup,
 };
 
 /// Server-side TLS: terminates HTTPS with a certificate and private key.
@@ -24,117 +20,37 @@ impl Tls {
     pub fn new(
         cert_path: &str,
         key_path: &str,
-    ) -> io::Result<Self> {
-        // Read certificate file.
-        let cert_file = File::open(cert_path)?;
-        let mut cert_reader = BufReader::new(cert_file);
-
-        let certificates =
-            rustls_pemfile::certs(&mut cert_reader)
-                .collect::<Result<Vec<_>, _>>()?;
-
-        if certificates.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "No certificates found",
-            ));
-        }
-
-        // Read private key file.
-        let key_file = File::open(key_path)?;
-        let mut key_reader = BufReader::new(key_file);
-
-        let private_key =
-            rustls_pemfile::private_key(&mut key_reader)?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "No private key found",
-                    )
-                })?;
-
-        let creds = Credentials {
-            certificates,
-            private_key,
-        };
-
+    ) -> Result<Self, TlsError> {
         Ok(Self {
-            creds,
+            // Tls doesn't verify clients, so no root CAs.
+            creds: Self::load_credentials(cert_path, key_path, None)?,
             acceptor: RwLock::new(None),
         })
     }
+}
 
+impl TlsSetup for Tls {
     /// Clone the built acceptor. The read lock is released before the
     /// caller runs the handshake. Cloning is cheap: the acceptor shares its
     /// configuration through an Arc.
-    pub fn get_acceptor(&self) -> io::Result<TlsAcceptor> {
-        let guard = self.acceptor.read().map_err(|_| {
-            io::Error::other(
-                "TLS acceptor lock poisoned",
-            )
-        })?;
+    fn get_acceptor(&self) -> Result<TlsAcceptor, TlsError> {
+        let guard = self.acceptor.read().map_err(|_| TlsError::LockPoisoned)?;
 
-        guard
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "TLS acceptor has not been built",
-                )
-            })
+        guard.as_ref().cloned().ok_or(TlsError::NotBuilt)
     }
-}
 
-impl TlsTerminator for Tls {
-    fn build(&self) -> io::Result<()> {
+    fn build(&self) -> Result<(), TlsError> {
         // Construct the Rustls server configuration.
-        // clone_key() makes an owned copy, since PrivateKeyDer isn't Clone.
-        // ServerConfig::builder() is deprecated since rustls 0.23.49, so the
-        // crypto provider (aws-lc-rs, rustls's default) is passed explicitly.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    error,
-                )
-            })?
-            .with_no_client_auth()
-            .with_single_cert(
-                self.creds.certificates.clone(),
-                self.creds.private_key.clone_key(),
-            )
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    error,
-                )
-            })?;
-
-        // Advertise HTTP/1.1 through ALPN.
-        config.alpn_protocols =
-            vec![b"http/1.1".to_vec()];
+        let config = self.creds.server_config()?;
 
         // Construct the reusable acceptor.
-        let acceptor = TlsAcceptor::from(
-            Arc::new(config)
-        );
+        let acceptor = TlsAcceptor::from(Arc::new(config));
 
         // Initialize it exactly once.
-        let mut guard = self.acceptor.write().map_err(|_| {
-            io::Error::other(
-                "TLS acceptor lock poisoned",
-            )
-        })?;
+        let mut guard = self.acceptor.write().map_err(|_| TlsError::LockPoisoned)?;
 
         if guard.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "TLS acceptor already built",
-            ));
+            return Err(TlsError::AlreadyBuilt);
         }
 
         *guard = Some(acceptor);

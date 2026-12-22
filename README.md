@@ -50,7 +50,7 @@ Then build L7 with an HTTPS frontend in `src/main.rs`:
 
 ```rust
 let tls = Tls::new("certs/cert.pem", "certs/key.pem")?;
-let l7 = L7::with_frontend_mode(FrontendMode::Https(tls));
+let l7 = L7::with_conn_mode(ConnectionMode::Https(tls));
 let lb = LoadBalancer::new(pool, LBMode::Application(l7));
 lb.listen("127.0.0.1:8443".parse()?).await?;
 ```
@@ -60,7 +60,7 @@ curl --cacert certs/cert.pem https://localhost:8443/
 ```
 
 The TLS acceptor is built once at startup and cloned (cheaply) into every
-connection task. Backends still receive plain HTTP. mTLS (`FrontendMode::MutualTls`)
+connection task. Backends still receive plain HTTP. mTLS (`ConnectionMode::MutualTls`)
 is reserved and returns an error for now.
 
 ## Architecture
@@ -70,9 +70,9 @@ LoadBalancer<S>
 ├── mode: LBMode
 │   ├── Transport(L4)     not implemented
 │   └── Application(L7)   Hyper HTTP reverse proxy
-│         └── frontend_mode: Http | Https(Tls) | MutualTls(Mtls)
+│         └── conn_mode: Http | Https(Tls) | MutualTls(Mtls)
 └── pool: Arc<Pool<S>>
-    ├── nodes: Vec<Backend>          BackendConfig + active_connections
+    ├── nodes: Vec<Node>             NodeConfig + active_connections
     ├── strategy: S: NodeSelector    RoundRobin or LeastConnection
     └── total_connections            accepted client connections
 ```
@@ -102,15 +102,15 @@ LoadBalancer<S>
 | -------------------------- | ----------------------------------------------------- |
 | `src/main.rs`              | Build the pool and load balancer, start listening.    |
 | `src/load_balancer.rs`     | `LoadBalancer<S>`: dispatches to the selected mode.   |
-| `src/connection.rs`        | `LBMode`, `FrontendMode`, shared `ConnectionGuard`.   |
+| `src/connection.rs`        | `LBMode`, `ConnectionMode`, shared `ConnectionGuard`.   |
 | `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
 | `src/connection/l7.rs`     | `L7`: HTTP/HTTPS server and request forwarding.       |
 | `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
-| `src/pool/backend.rs`      | `BackendConfig` (address, weight) and `Backend`.      |
+| `src/pool/nodes.rs`        | `NodeConfig` (address, weight) and `Node`.            |
 | `src/pool/strategy.rs`     | `NodeSelector` and all strategies.                    |
 | `src/tls.rs`               | Declares the TLS modules.                             |
 | `src/tls/credentials.rs`   | `Credentials`: certificate chain and private key.     |
-| `src/tls/terminator.rs`    | `TlsTerminator` trait: build an acceptor.             |
+| `src/tls/setup.rs`         | `TlsSetup` trait: load credentials, build config.     |
 | `src/tls/tls.rs`           | `Tls`: loads PEM files, builds the `TlsAcceptor`.     |
 | `src/tls/mtls.rs`          | `Mtls` placeholder.                                   |
 

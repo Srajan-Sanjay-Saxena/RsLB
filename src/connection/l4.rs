@@ -1,8 +1,4 @@
-use std::{
-    io,
-    net::SocketAddr,
-    sync::Arc,
-};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use tokio::{
     io::copy_bidirectional,
@@ -10,9 +6,7 @@ use tokio::{
 };
 
 use super::ConnectionGuard;
-use crate::{
-    pool::{NodeSelector, Pool},
-};
+use crate::pool::{NodeSelector, Pool};
 
 pub struct L4;
 
@@ -35,11 +29,7 @@ impl L4 {
             let pool = Arc::clone(&pool);
 
             tokio::spawn(async move {
-                Self::handle_connection(
-                    client_stream,
-                    pool,
-                )
-                .await;
+                Self::handle_connection(client_stream, pool).await;
             });
         }
     }
@@ -60,36 +50,24 @@ impl L4 {
         println!("Selected backend: {backend_address}");
 
         // 2. Track this TCP connection.
-        let _connection_guard = ConnectionGuard::new(
-            &pool.total_connections,
-            &backend.active_connections,
-        );
+        let _connection_guard =
+            ConnectionGuard::new(&pool.total_connections, &backend.active_connections);
 
         // 3. Connect to the selected backend.
-        let mut backend_stream =
-            match TcpStream::connect(backend_address).await {
-                Ok(stream) => stream,
+        let mut backend_stream = match TcpStream::connect(backend_address).await {
+            Ok(stream) => stream,
 
-                Err(error) => {
-                    eprintln!(
-                        "Failed to connect to backend {backend_address}: {error}"
-                    );
+            Err(error) => {
+                eprintln!("Failed to connect to backend {backend_address}: {error}");
 
-                    return;
-                }
-            };
+                return;
+            }
+        };
 
-        println!(
-            "Established connection: {client_stream:?} -> {backend_address}"
-        );
+        println!("Established connection: {client_stream:?} -> {backend_address}");
 
         // 4. Forward bytes in both directions.
-        match copy_bidirectional(
-            &mut client_stream,
-            &mut backend_stream,
-        )
-        .await
-        {
+        match copy_bidirectional(&mut client_stream, &mut backend_stream).await {
             Ok((client_to_backend, backend_to_client)) => {
                 println!(
                     "Connection closed: {backend_address}. \
@@ -99,9 +77,7 @@ impl L4 {
             }
 
             Err(error) => {
-                eprintln!(
-                    "TCP forwarding failed for {backend_address}: {error}"
-                );
+                eprintln!("TCP forwarding failed for {backend_address}: {error}");
             }
         }
     }

@@ -1,7 +1,7 @@
 mod pool;
 mod load_balancer;
 mod connection;
-mod tls;
+mod transport_security;
 
 use std::net::SocketAddr;
 
@@ -16,9 +16,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pool = Pool::new(RoundRobin::new());
 
     pool.add_nodes(vec![
-        NodeConfig { socket_address: "127.0.0.1:9001".parse()?, weight: 1 },
-        NodeConfig { socket_address: "127.0.0.1:9002".parse()?, weight: 1 },
-        NodeConfig { socket_address: "127.0.0.1:9003".parse()?, weight: 1 },
+        NodeConfig { address: "127.0.0.1:9001".parse()?, weight: 1 },
+        NodeConfig { address: "127.0.0.1:9002".parse()?, weight: 1 },
+        NodeConfig { address: "127.0.0.1:9003".parse()?, weight: 1 },
     ]);
 
     let l7 = L7::new();

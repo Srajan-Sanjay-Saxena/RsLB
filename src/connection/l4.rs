@@ -5,7 +5,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-use super::ConnectionGuard;
+use super::ActiveGuard;
 use crate::pool::{NodeSelector, Pool};
 
 pub struct L4;
@@ -25,7 +25,7 @@ impl L4 {
 
             println!("New TCP connection from {client_addr}");
 
-            // total_connections is incremented by ConnectionGuard.
+            // total_assigned is incremented by ActiveGuard.
             let pool = Arc::clone(&pool);
 
             tokio::spawn(async move {
@@ -39,19 +39,19 @@ impl L4 {
         pool: Arc<Pool<S>>,
     ) {
         // 1. Select a backend.
-        let Some(backend) = pool.select_backend() else {
+        let Some(node) = pool.pick_node() else {
             eprintln!("No available backend");
 
             return;
         };
 
-        let backend_address = backend.config.socket_address;
+        let backend_address = node.config.address;
 
         println!("Selected backend: {backend_address}");
 
         // 2. Track this TCP connection.
         let _connection_guard =
-            ConnectionGuard::new(&pool.total_connections, &backend.active_connections);
+            ActiveGuard::new(&pool.total_assigned, &node.in_flight);
 
         // 3. Connect to the selected backend.
         let mut backend_stream = match TcpStream::connect(backend_address).await {

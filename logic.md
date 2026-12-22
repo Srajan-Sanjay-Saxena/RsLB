@@ -13,7 +13,7 @@ Two things happen in that line:
 
 - `LoadBalancer<S>` is a generic struct. `S` is a placeholder for the concrete
   strategy type, such as `LoadBalancer<RoundRobin>` or
-  `LoadBalancer<LeastConnection>`.
+  `LoadBalancer<LeastConnections>`.
 - `<S: NodeSelector>` is a trait bound: "for every type `S` that implements
   `NodeSelector`, these methods exist on `LoadBalancer<S>`."
 
@@ -26,7 +26,7 @@ no `dyn`, no vtable.
 
 ### But `NodeSelector` is implemented on the strategies, not on `LoadBalancer`?
 
-Right, and that's why the bound exists. `RoundRobin` and `LeastConnection`
+Right, and that's why the bound exists. `RoundRobin` and `LeastConnections`
 implement `NodeSelector`. When we write `LoadBalancer<RoundRobin>`, Rust sets
 `S = RoundRobin` and checks that `RoundRobin: NodeSelector`. We're not
 implementing `NodeSelector` for `LoadBalancer`. We're saying `LoadBalancer`
@@ -43,7 +43,7 @@ call `select_node(&self)` with no lock. The trait also requires
 ### How does least-connections pick a backend?
 
 It scans the backends and picks the one with the smallest
-`active_connections`. `min_by_key` returns the first minimum, so ties go to the
+`in_flight`. `min_by_key` returns the first minimum, so ties go to the
 earlier backend. An empty list returns `None`.
 
 A hand-written loop works too, but these mistakes are easy to make:
@@ -64,7 +64,7 @@ It's nginx's algorithm. For every selection:
 With weights 5, 1, 1 the order is A A B A C A A. Heavy backends get their share
 spread out, not in a burst.
 
-`total_weights` and the current values have to be initialised on the first
+`total_weight` and the current values have to be initialised on the first
 selection, when the nodes are known, and every selection updates several values
 together. Atomics can't update several values as one step, so both fields live
 in one `Mutex<SmoothWrrState>`. The lock is held only for a few additions.
@@ -116,7 +116,7 @@ strategy. Everything we mutate through the shared pool is atomic (or behind a
 
 The pool. If the modes received `nodes` and `strategy` separately, each mode
 would need to know how the load balancer is built. Instead each mode calls
-`pool.select_backend()` and doesn't know whether it's round-robin or
+`pool.pick_node()` and doesn't know whether it's round-robin or
 least-connections:
 
 - `Pool`: owns the backends and the strategy, and decides which backend is used.
@@ -126,7 +126,7 @@ least-connections:
 We later moved from passing `Arc<LoadBalancer<S>>` to passing `Arc<Pool<S>>`,
 because the modes only need the pool.
 
-### Where should `total_connections` live?
+### Where should `total_assigned` live?
 
 In `Pool`. It describes the traffic the pool distributes, and keeping it there
 means the modes don't need an extra argument. They update it through the pool.
@@ -177,12 +177,12 @@ The atomic gives mutability through a shared reference. The handler owns an
 `Arc<Pool<S>>`, the pool owns the backends, so the borrowed counter is valid
 for as long as the guard lives. The guard doesn't need its own ownership.
 
-### Why one `ConnectionGuard` for both L4 and L7?
+### Why one `ActiveGuard` for both L4 and L7?
 
-Both modes do the same accounting: +1 to the pool's `total_connections` and
-the backend's `active_connections` on start, -1 to `active_connections` on
+Both modes do the same accounting: +1 to the pool's `total_assigned` and
+the backend's `in_flight` on start, -1 to `in_flight` on
 end. The guard lives in `connection.rs` and is used per TCP connection in L4
-and per HTTP request in L7. Because the guard does the `total_connections`
+and per HTTP request in L7. Because the guard does the `total_assigned`
 increment, the accept loops must not increment it again, or every connection
 is counted twice.
 
@@ -202,7 +202,7 @@ No.
 | Can change traffic | No | Yes: Host, URI, headers |
 | Backend down | Client connection is dropped | Client gets a proper 502 |
 
-The accept loop and `pool.select_backend()` are the same. Connection handling
+The accept loop and `pool.pick_node()` are the same. Connection handling
 is not, so each mode has its own handler.
 
 ### Should L7 parse HTTP by hand?
@@ -224,8 +224,8 @@ backends).
    header to the backend.
 7. `forward_request`: rebuild the request with `Full<Bytes>`, send it with the
    Hyper client, collect the response body, rebuild the response.
-8. Map `ForwardError::BackendRequestFailed` and
-   `ForwardError::BackendResponseReadFailed` to 502.
+8. Map `ForwardError::RequestFailed` and
+   `ForwardError::ResponseBodyFailed` to 502.
 
 Hyper then writes the response back to the client.
 
@@ -293,18 +293,18 @@ The private key is kept separately and never sent.
 ### Why are the root CAs in `Credentials` too?
 
 `Credentials` holds everything loaded from PEM files: `cert_chain` and
-`private_key` (who rslb is) and `root_ca_certificates` (whom rslb trusts).
+`private_key` (who rslb is) and `trusted_cas` (whom rslb trusts).
 Keeping all three together lets `Mtls` be just `{ creds, client_config }`. The
-cost is that it mixes identity with trust: `Tls` doesn't verify clients, so its
-`root_ca_certificates` is always empty. `load_credentials` takes the CA path as
-an `Option`: `Tls` passes `None`, `Mtls` passes the backend CA.
+cost is that it mixes identity with trust: `Https` doesn't verify clients, so its
+`trusted_cas` is always empty. `load_credentials` takes the CA path as
+an `Option`: `Https` passes `None`, `Mtls` passes the backend CA.
 
 ### Why a `TlsSetup` trait (first called `TlsTerminator`)?
 
-Both `Tls` and `Mtls` read a certificate chain and private key from PEM files
+Both `Https` and `Mtls` read a certificate chain and private key from PEM files
 and keep them as `Credentials`, so loading is a provided method on the trait
 (`load_credentials`, which also loads the root CAs). Building the rustls
-configuration differs, so each type implements `build()`: `Tls` builds a
+configuration differs, so each type implements `build_acceptor()`: `Https` builds a
 `ServerConfig` for clients, and `Mtls` will build a `ClientConfig` for
 connecting to backends.
 
@@ -314,9 +314,9 @@ terminate it. `TlsSetup` covers both sides.
 
 ### Why `RwLock<Option<TlsAcceptor>>`?
 
-The acceptor starts as `None` and becomes `Some` after `build()`. The write
-lock protects that one-time initialisation. A second `build()` returns
-`AlreadyExists`. The read lock protects access in `get_acceptor()`, which
+The acceptor starts as `None` and becomes `Some` after `build_acceptor()`. The write
+lock protects that one-time initialisation. A second `build_acceptor()` returns
+`AlreadyExists`. The read lock protects access in `acceptor()`, which
 clones the acceptor and releases the lock before the handshake runs.
 
 ### What does "lock poisoned" mean?
@@ -334,9 +334,9 @@ So a held lock means you wait, and a poisoned lock means a past panic. For an
 `RwLock`, only a panic while holding the write guard poisons it; a reader can't
 change the data.
 
-`get_acceptor()` turns the `PoisonError` into an `io::Error` so `listen()`
+`acceptor()` turns the `PoisonError` into an `io::Error` so `listen()`
 fails with a readable error instead of panicking on `.unwrap()`. In practice it
-can't happen here: nothing that can panic runs while `build()` holds the write
+can't happen here: nothing that can panic runs while `build_acceptor()` holds the write
 guard, and the `Option` is either `None` or `Some(acceptor)`, never
 half-written. Two simpler options if we want them later:
 
@@ -345,14 +345,14 @@ half-written. Two simpler options if we want them later:
 - Use `std::sync::OnceLock<TlsAcceptor>`, which is built for "set once, then
   read" and never poisons.
 
-### Why is `get_acceptor` a required method on `TlsSetup`?
+### Why is `acceptor` a required method on `TlsSetup`?
 
 Callers get the acceptor through the trait, the same way for every TLS type. It
 can't be a provided (default) method, because a default method can't read a
-struct's fields: the trait doesn't know `Tls` has an `acceptor` field. Making
+struct's fields: the trait doesn't know `Https` has an `acceptor` field. Making
 it provided would need an extra required accessor such as
 `fn acceptor(&self) -> &RwLock<Option<TlsAcceptor>>`, which isn't worth it with
-one implementation. So each type writes its own `get_acceptor`.
+one implementation. So each type writes its own `acceptor`.
 
 ### Why `clone_key()` and why clone the acceptor?
 
@@ -375,7 +375,33 @@ resulting TLS stream. ALPN advertises `http/1.1`.
 `ServerConfig::builder_with_provider(aws_lc_rs::default_provider())` followed
 by `with_safe_default_protocol_versions()`.
 
+### How is each `TransportSecurity` variant wired into L7?
+
+`L7::listen` builds everything once, before accepting connections:
+
+| Variant | Client side (leg 1) | Backend side (leg 2) |
+| --- | --- | --- |
+| `Plaintext(Http)` | no acceptor | plain HTTP client |
+| `Tls(Https)` | `Https` acceptor | plain HTTP client |
+| `MutualTls(Mtls)` | `Mtls` acceptor | hyper-rustls client built from `mtls.client_config()` |
+
+`TransportSecurity::tls_setup()` returns the `Tls` or `MutualTls` setup as a
+`&dyn TlsSetup`, so one code path builds the acceptor for both. That needs
+`where Self: Sized` on `load_credentials`, which has no `self` and can't be
+called through a trait object.
+
+The plain and mTLS backend clients have different connector types
+(`HttpConnector` vs `HttpsConnector<HttpConnector>`), so the code from the
+accept loop down is generic over the connector `C`, carried in
+`Upstream<C> { client, scheme }`. `scheme` is `http` or `https` and goes into
+the backend URI. hyper-rustls runs `tokio_rustls::TlsConnector` on every new
+backend connection and Hyper reuses those connections, so a new mTLS handshake
+isn't needed for every request. `https_only()` stops rslb from falling back to
+plain HTTP to a backend.
+
 ### What's next for TLS?
 
-mTLS: store trusted client CA certificates, verify client certificates, and
-implement `TlsSetup` for `Mtls`.
+- A handshake timeout, so a client that connects and never sends a
+  ClientHello can't hold a connection open forever (see `toDo.md`).
+- Optionally, verifying client certificates on leg 1 as well. Today `Mtls`
+  is mutual only towards backends; clients are not asked for a certificate.

@@ -6,57 +6,39 @@ pub mod l7;
 pub use l4::L4;
 pub use l7::L7;
 
-use crate::tls::{Mtls, Tls};
-
 pub enum LBMode {
     Transport(L4),
     Application(L7),
 }
 
-/// Plain HTTP frontend: no TLS configuration to build.
-pub struct Http;
-
-/// How L7 secures traffic.
+/// RAII guard for one unit of work assigned to a node: a TCP connection in
+/// L4, an HTTP request in L7.
 ///
-/// - `Http`: plain HTTP from clients and to backends.
-/// - `Https`: terminate TLS from clients, plain HTTP to backends.
-/// - `MutualTls`: terminate TLS from clients, mutual TLS to backends
-///   (`Mtls` is implemented; L7 doesn't use it yet).
-pub enum ConnectionMode {
-    Http(Http),
-    Https(Tls),
-    MutualTls(Mtls),
+/// Creating it increments the pool's cumulative `total_assigned` and the
+/// node's `in_flight`. Dropping it decrements `in_flight`, on every exit
+/// path: normal completion, early returns, and cancellation.
+struct ActiveGuard<'a> {
+    total_assigned: &'a AtomicUsize,
+    in_flight: &'a AtomicUsize,
 }
 
-/// RAII guard for one unit of work assigned to a backend: a TCP connection
-/// in L4, an HTTP request in L7.
-///
-/// Creating it increments the pool's cumulative `total_connections` and the
-/// backend's `active_connections`. Dropping it decrements
-/// `active_connections`, on every exit path: normal completion, early
-/// returns, and cancellation.
-struct ConnectionGuard<'a> {
-    total_connections: &'a AtomicUsize,
-    active_connections: &'a AtomicUsize,
-}
-
-impl<'a> ConnectionGuard<'a> {
+impl<'a> ActiveGuard<'a> {
     fn new(
-        total_connections: &'a AtomicUsize,
-        active_connections: &'a AtomicUsize,
+        total_assigned: &'a AtomicUsize,
+        in_flight: &'a AtomicUsize,
     ) -> Self {
-        total_connections.fetch_add(1, Ordering::Relaxed);
-        active_connections.fetch_add(1, Ordering::Relaxed);
+        total_assigned.fetch_add(1, Ordering::Relaxed);
+        in_flight.fetch_add(1, Ordering::Relaxed);
 
         Self {
-            total_connections,
-            active_connections,
+            total_assigned,
+            in_flight,
         }
     }
 }
 
-impl Drop for ConnectionGuard<'_> {
+impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }

@@ -20,8 +20,9 @@ use hyper::{
     Uri,
 };
 
+use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
+    client::legacy::{connect::Connect, Client},
     rt::{TokioExecutor, TokioIo},
 };
 
@@ -29,29 +30,38 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
 };
+use tokio_rustls::TlsAcceptor;
 
-use super::{ConnectionGuard, ConnectionMode, Http};
+use super::ActiveGuard;
 use crate::{
     pool::{NodeSelector, Pool},
-    tls::TlsSetup,
+    transport_security::{Http, TransportSecurity},
 };
 
 /// Why forwarding a request to the backend failed.
 enum ForwardError {
     /// Connecting to the backend or sending the request failed.
-    BackendRequestFailed(hyper_util::client::legacy::Error),
+    RequestFailed(hyper_util::client::legacy::Error),
     /// The backend responded, but reading its body failed.
-    BackendResponseReadFailed(hyper::Error),
+    ResponseBodyFailed(hyper::Error),
+}
+
+/// The Hyper client L7 uses to reach backends, and the URI scheme it speaks.
+/// `C` is the connector: plain HTTP, or HTTPS with mutual TLS.
+#[derive(Clone)]
+struct Upstream<C> {
+    client: Client<C, Full<Bytes>>,
+    scheme: &'static str,
 }
 
 pub struct L7 {
-    pub conn_mode: ConnectionMode,
+    pub transport_security: TransportSecurity,
 }
 
 impl Default for L7 {
     fn default() -> Self {
         Self {
-            conn_mode: ConnectionMode::Http(Http),
+            transport_security: TransportSecurity::Plaintext(Http),
         }
     }
 }
@@ -62,10 +72,10 @@ impl L7 {
         Self::default()
     }
 
-    pub fn with_conn_mode(
-        conn_mode: ConnectionMode,
+    pub fn with_transport_security(
+        transport_security: TransportSecurity,
     ) -> Self {
-        Self { conn_mode }
+        Self { transport_security }
     }
 
     pub async fn listen<S>(
@@ -76,24 +86,14 @@ impl L7 {
     where
         S: NodeSelector + 'static,
     {
-        // Build the TLS acceptor once, before accepting connections.
-        let tls_acceptor = match &self.conn_mode {
-            ConnectionMode::Http(_) => None,
-
-            ConnectionMode::Https(tls) => {
-                tls.build()?;
-                Some(tls.get_acceptor()?)
+        // Client side: build the TLS acceptor once, before accepting
+        // connections. Tls and MutualTls terminate client TLS the same way.
+        let tls_acceptor = match self.transport_security.tls_setup() {
+            Some(tls) => {
+                tls.build_acceptor()?;
+                Some(tls.acceptor()?)
             }
-
-            ConnectionMode::MutualTls(_) => {
-                // TODO: wire Mtls into L7: terminate client TLS with
-                // mtls.build()/get_acceptor(), and connect to backends with
-                // mtls.client_config().
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "mTLS is not wired into L7 yet",
-                ));
-            }
+            None => None,
         };
 
         let listener = TcpListener::bind(address).await?;
@@ -101,17 +101,58 @@ impl L7 {
         let scheme = if tls_acceptor.is_some() { "https" } else { "http" };
         println!("L7 Load Balancer listening on {scheme}://{address}");
 
-        let client: Client<HttpConnector, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build_http();
+        // Backend side: build the client once. The plain and mTLS clients have
+        // different connector types, so each arm runs the generic accept loop
+        // with its own Upstream.
+        match &self.transport_security {
+            TransportSecurity::Plaintext(_) | TransportSecurity::Tls(_) => {
+                let upstream = Upstream {
+                    client: Client::builder(TokioExecutor::new()).build_http(),
+                    scheme: "http",
+                };
 
+                Self::accept_loop(listener, tls_acceptor, pool, upstream).await
+            }
+
+            TransportSecurity::MutualTls(mtls) => {
+                // hyper-rustls runs tokio_rustls::TlsConnector over each new
+                // TCP connection, and Hyper reuses those connections.
+                // https_only: never fall back to plain HTTP to a backend.
+                let connector = HttpsConnectorBuilder::new()
+                    .with_tls_config(mtls.client_config()?)
+                    .https_only()
+                    .enable_http1()
+                    .build();
+
+                let upstream = Upstream {
+                    client: Client::builder(TokioExecutor::new()).build(connector),
+                    scheme: "https",
+                };
+
+                Self::accept_loop(listener, tls_acceptor, pool, upstream).await
+            }
+        }
+    }
+
+    /// Accept client connections forever, terminating TLS if configured.
+    async fn accept_loop<S, C>(
+        listener: TcpListener,
+        tls_acceptor: Option<TlsAcceptor>,
+        pool: Arc<Pool<S>>,
+        upstream: Upstream<C>,
+    ) -> io::Result<()>
+    where
+        S: NodeSelector + 'static,
+        C: Connect + Clone + Send + Sync + 'static,
+    {
         loop {
             let (client_stream, client_addr) = listener.accept().await?;
 
             println!("New connection from {client_addr}");
 
-            // total_connections is incremented per request by ConnectionGuard.
+            // total_assigned is incremented per request by ActiveGuard.
             let pool = Arc::clone(&pool);
-            let client = client.clone();
+            let upstream = upstream.clone();
 
             if let Some(acceptor) = &tls_acceptor {
                 // HTTPS mode: handshake first, then serve HTTP over TLS.
@@ -136,7 +177,7 @@ impl L7 {
                     Self::serve_http_connection(
                         tls_stream,
                         pool,
-                        client,
+                        upstream,
                     )
                     .await;
                 });
@@ -146,7 +187,7 @@ impl L7 {
                     Self::serve_http_connection(
                         client_stream,
                         pool,
-                        client,
+                        upstream,
                     )
                     .await;
                 });
@@ -155,27 +196,28 @@ impl L7 {
     }
 
     /// Serve HTTP/1 on any byte stream: a plain TcpStream or a TlsStream.
-    async fn serve_http_connection<I, S>(
+    async fn serve_http_connection<I, S, C>(
         stream: I,
         pool: Arc<Pool<S>>,
-        client: Client<HttpConnector, Full<Bytes>>,
+        upstream: Upstream<C>,
     )
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         S: NodeSelector + 'static,
+        C: Connect + Clone + Send + Sync + 'static,
     {
         let io = TokioIo::new(stream);
 
         let service = service_fn(
             move |request: Request<Incoming>| {
                 let pool = Arc::clone(&pool);
-                let client = client.clone();
+                let upstream = upstream.clone();
 
                 async move {
                     Self::handle_request(
                         request,
                         pool,
-                        client,
+                        upstream,
                     )
                     .await
                 }
@@ -191,11 +233,15 @@ impl L7 {
         }
     }
 
-    async fn handle_request<S: NodeSelector + 'static>(
+    async fn handle_request<S, C>(
         request: Request<Incoming>,
         pool: Arc<Pool<S>>,
-        client: Client<HttpConnector, Full<Bytes>>,
-    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        upstream: Upstream<C>,
+    ) -> Result<Response<Full<Bytes>>, Infallible>
+    where
+        S: NodeSelector + 'static,
+        C: Connect + Clone + Send + Sync + 'static,
+    {
         println!(
             "Received request: {} {}",
             request.method(),
@@ -203,22 +249,22 @@ impl L7 {
         );
 
         // 1. Select backend.
-        let Some(backend) = pool.select_backend() else {
+        let Some(node) = pool.pick_node() else {
             return Ok(Self::error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No available backend",
             ));
         };
 
-        let backend_address = backend.config.socket_address;
+        let backend_address = node.config.address;
 
         println!("Selected backend: {backend_address}");
 
         // 2. Track this request.
-        // active_connections is decremented automatically when this handler exits.
-        let _connection_guard = ConnectionGuard::new(
-            &pool.total_connections,
-            &backend.active_connections,
+        // in_flight is decremented automatically when this handler exits.
+        let _connection_guard = ActiveGuard::new(
+            &pool.total_assigned,
+            &node.in_flight,
         );
 
         // 3. Separate request metadata and body.
@@ -245,7 +291,8 @@ impl L7 {
             .unwrap_or("/");
 
         let backend_uri: Uri = match format!(
-            "http://{backend_address}{path_and_query}"
+            "{}://{backend_address}{path_and_query}",
+            upstream.scheme
         )
         .parse()
         {
@@ -272,13 +319,13 @@ impl L7 {
             parts,
             request_body,
             backend_address,
-            &client,
+            &upstream.client,
         )
         .await
         {
             Ok(response) => Ok(response),
 
-            Err(ForwardError::BackendRequestFailed(error)) => {
+            Err(ForwardError::RequestFailed(error)) => {
                 eprintln!(
                     "Backend request failed ({backend_address}): {error}"
                 );
@@ -289,7 +336,7 @@ impl L7 {
                 ))
             }
 
-            Err(ForwardError::BackendResponseReadFailed(error)) => {
+            Err(ForwardError::ResponseBodyFailed(error)) => {
                 eprintln!("Failed to read backend response: {error}");
 
                 Ok(Self::error_response(
@@ -300,16 +347,19 @@ impl L7 {
         }
 
         // _connection_guard is dropped here.
-        // active_connections is decremented automatically.
+        // in_flight is decremented automatically.
     }
 
     /// Send the request to the backend and collect its response.
-    async fn forward_request(
+    async fn forward_request<C>(
         parts: Parts,
         request_body: Bytes,
         backend_address: SocketAddr,
-        client: &Client<HttpConnector, Full<Bytes>>,
-    ) -> Result<Response<Full<Bytes>>, ForwardError> {
+        backend_client: &Client<C, Full<Bytes>>,
+    ) -> Result<Response<Full<Bytes>>, ForwardError>
+    where
+        C: Connect + Clone + Send + Sync + 'static,
+    {
         // Reconstruct request.
         let backend_request = Request::from_parts(
             parts,
@@ -317,10 +367,10 @@ impl L7 {
         );
 
         // Forward request.
-        let backend_response = client
+        let backend_response = backend_client
             .request(backend_request)
             .await
-            .map_err(ForwardError::BackendRequestFailed)?;
+            .map_err(ForwardError::RequestFailed)?;
 
         println!("Received response from {backend_address}");
 
@@ -331,7 +381,7 @@ impl L7 {
         let response_body = response_body
             .collect()
             .await
-            .map_err(ForwardError::BackendResponseReadFailed)?
+            .map_err(ForwardError::ResponseBodyFailed)?
             .to_bytes();
 
         // Reconstruct response for client.

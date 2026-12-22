@@ -3,22 +3,18 @@ use std::sync::{Arc, RwLock};
 use rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsAcceptor;
 
-use crate::tls::{
-    credentials::Credentials,
-    error::{MtlsError, TlsError},
-    setup::TlsSetup,
-};
+use super::{Credentials, MtlsError, TlsError, TlsSetup};
 
 /// TLS on both sides of rslb, with one set of credentials.
 ///
-/// - Client -> rslb: `build()` makes the acceptor that terminates client TLS
+/// - Client -> rslb: `build_acceptor()` makes the acceptor that terminates client TLS
 ///   with `creds.cert_chain`.
 /// - rslb -> backend: `client_config()` makes the config for mutual TLS. rslb
 ///   presents the same `creds.cert_chain` as its client certificate and
-///   verifies backends against `creds.root_ca_certificates`.
+///   verifies backends against `creds.trusted_cas`.
 pub struct Mtls {
     pub creds: Credentials,
-    /// None until `build()` runs, then Some(acceptor) for the rest of the run.
+    /// None until `build_acceptor()` runs, then Some(acceptor) for the rest of the run.
     pub acceptor: RwLock<Option<TlsAcceptor>>,
 }
 
@@ -28,21 +24,21 @@ impl Mtls {
     pub fn new(
         cert_path: &str,
         key_path: &str,
-        backend_ca_path: &str,
+        trusted_ca_path: &str,
     ) -> Result<Self, TlsError> {
         Ok(Self {
-            creds: Self::load_credentials(cert_path, key_path, Some(backend_ca_path))?,
+            creds: Self::load_credentials(cert_path, key_path, Some(trusted_ca_path))?,
             acceptor: RwLock::new(None),
         })
     }
 
-    /// Build the rustls client config for mutual TLS to backends. It's meant
-    /// to be built once at startup and handed to L7's backend client, so it
-    /// isn't stored here. (Not wired into L7 yet.)
+    /// Build the rustls client config for mutual TLS to backends. L7 builds it
+    /// once at startup and hands it to its backend client, so it isn't
+    /// stored here.
     pub fn client_config(&self) -> Result<ClientConfig, MtlsError> {
         // Trust only the CA that signed backend certificates.
         let mut roots = RootCertStore::empty();
-        for cert in &self.creds.root_ca_certificates {
+        for cert in &self.creds.trusted_cas {
             roots.add(cert.clone()).map_err(MtlsError::InvalidRootCertificate)?;
         }
 
@@ -64,10 +60,10 @@ impl Mtls {
 
 impl TlsSetup for Mtls {
     /// Build the acceptor that terminates client TLS.
-    fn build(&self) -> Result<(), TlsError> {
+    fn build_acceptor(&self) -> Result<(), TlsError> {
         let config = self.creds.server_config()?;
 
-        let mut guard = self.acceptor.write().map_err(|_| TlsError::LockPoisoned)?;
+        let mut guard = self.acceptor.write().map_err(|_| TlsError::AcceptorLockPoisoned)?;
 
         if guard.is_some() {
             return Err(TlsError::AlreadyBuilt);
@@ -79,8 +75,8 @@ impl TlsSetup for Mtls {
     }
 
     /// Clone the built acceptor.
-    fn get_acceptor(&self) -> Result<TlsAcceptor, TlsError> {
-        let guard = self.acceptor.read().map_err(|_| TlsError::LockPoisoned)?;
+    fn acceptor(&self) -> Result<TlsAcceptor, TlsError> {
+        let guard = self.acceptor.read().map_err(|_| TlsError::AcceptorLockPoisoned)?;
 
         guard.as_ref().cloned().ok_or(TlsError::NotBuilt)
     }

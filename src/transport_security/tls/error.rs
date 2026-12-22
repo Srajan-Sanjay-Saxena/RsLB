@@ -25,13 +25,13 @@ pub enum TlsError {
 
     /// A thread panicked while holding the acceptor's write lock.
     #[error("TLS acceptor lock poisoned")]
-    LockPoisoned,
+    AcceptorLockPoisoned,
 
-    /// `build()` was called a second time.
+    /// `build_acceptor()` was called a second time.
     #[error("TLS acceptor already built")]
     AlreadyBuilt,
 
-    /// `get_acceptor()` was called before `build()`.
+    /// `acceptor()` was called before `build_acceptor()`.
     #[error("TLS acceptor has not been built")]
     NotBuilt,
 }
@@ -57,7 +57,7 @@ impl From<TlsError> for io::Error {
             TlsError::ReadFile { source, .. } => source.kind(),
             TlsError::NoCertificates { .. } | TlsError::NoPrivateKey { .. } => io::ErrorKind::InvalidData,
             TlsError::InvalidServerConfig(_) => io::ErrorKind::InvalidInput,
-            TlsError::LockPoisoned => io::ErrorKind::Other,
+            TlsError::AcceptorLockPoisoned => io::ErrorKind::Other,
             TlsError::AlreadyBuilt => io::ErrorKind::AlreadyExists,
             TlsError::NotBuilt => io::ErrorKind::NotFound,
         };

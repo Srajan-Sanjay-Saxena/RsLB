@@ -49,8 +49,8 @@ openssl req -x509 -newkey rsa:2048 \
 Then build L7 with an HTTPS frontend in `src/main.rs`:
 
 ```rust
-let tls = Tls::new("certs/cert.pem", "certs/key.pem")?;
-let l7 = L7::with_conn_mode(ConnectionMode::Https(tls));
+let https = Https::new("certs/cert.pem", "certs/key.pem")?;
+let l7 = L7::with_transport_security(TransportSecurity::Tls(https));
 let lb = LoadBalancer::new(pool, LBMode::Application(l7));
 lb.listen("127.0.0.1:8443".parse()?).await?;
 ```
@@ -60,39 +60,63 @@ curl --cacert certs/cert.pem https://localhost:8443/
 ```
 
 The TLS acceptor is built once at startup and cloned (cheaply) into every
-connection task. Backends still receive plain HTTP. mTLS (`ConnectionMode::MutualTls`)
-is reserved and returns an error for now.
+connection task. Backends still receive plain HTTP.
+
+## Mutual TLS to backends
+
+`TransportSecurity::MutualTls` terminates client TLS like `Tls`, then connects
+to each backend over HTTPS with mutual TLS: rslb presents its certificate, and
+verifies the backend's certificate against a CA you trust.
+
+```rust
+let mtls = Mtls::new(
+    "certs/rslb.pem",        // rslb's certificate: server cert for clients, client cert for backends
+    "certs/rslb.key",
+    "certs/internal-ca.pem", // CA that signed the backends' certificates
+)?;
+let l7 = L7::with_transport_security(TransportSecurity::MutualTls(mtls));
+```
+
+Certificate requirements:
+
+- rslb's certificate needs `extendedKeyUsage = serverAuth, clientAuth`, since
+  it's used towards clients and towards backends, and must be signed by a CA
+  both trust.
+- Backend certificates must be signed by the CA passed to `Mtls::new` and
+  include `subjectAltName = IP:127.0.0.1` (rslb connects to backends by IP).
+- rslb never falls back to plain HTTP: a backend with an untrusted
+  certificate, or one that doesn't speak TLS, gets a 502.
 
 ## Architecture
 
 ```
 LoadBalancer<S>
 ├── mode: LBMode
-│   ├── Transport(L4)     not implemented
+│   ├── Transport(L4)     raw TCP forwarding
 │   └── Application(L7)   Hyper HTTP reverse proxy
-│         └── conn_mode: Http | Https(Tls) | MutualTls(Mtls)
+│         └── transport_security: Plaintext(Http) | Tls(Https) | MutualTls(Mtls)
 └── pool: Arc<Pool<S>>
-    ├── nodes: Vec<Node>             NodeConfig + active_connections
-    ├── strategy: S: NodeSelector    RoundRobin or LeastConnection
-    └── total_connections            accepted client connections
+    ├── nodes: Vec<Node>             NodeConfig + in_flight
+    ├── strategy: S: NodeSelector    RoundRobin, LeastConnections, ...
+    └── total_assigned               connections (L4) / requests (L7) so far
 ```
 
 - **`NodeSelector`** is the strategy trait. `Pool<S>` is generic over it, so
   the strategy is chosen at compile time with no dynamic dispatch.
 - **`Arc<Pool<S>>`** is shared by every connection task. All shared mutable
   state is atomic, so no `Mutex` is needed.
-- **`ActiveRequestGuard`** increments a backend's `active_connections` when a
-  request is assigned to it and decrements it on drop, including on early
-  returns. `LeastConnection` reads these counts.
-- **`total_connections`** counts accepted client TCP connections. It only
-  grows.
+- **`ActiveGuard`** increments a node's `in_flight` when a connection (L4) or
+  request (L7) is assigned to it and decrements it on drop, including on early
+  returns. `LeastConnections` reads these counts.
+- **`total_assigned`** counts every connection (L4) or request (L7) assigned
+  so far. It only grows.
 
 ## Strategies
 
 | Strategy          | Picks                                                          |
 | ----------------- | -------------------------------------------------------------- |
 | `RoundRobin`      | Backends in order, wrapping around. Used by `main.rs`.         |
-| `LeastConnection` | The backend with the fewest active requests; ties go first.    |
+| `LeastConnections` | The node with the fewest in-flight connections or requests; ties go first. |
 | `SmoothWeightedRoundRobin` | In proportion to each backend's weight, spread out (nginx's algorithm). |
 | `Random`          | A uniformly random backend.                                    |
 
@@ -102,17 +126,23 @@ LoadBalancer<S>
 | -------------------------- | ----------------------------------------------------- |
 | `src/main.rs`              | Build the pool and load balancer, start listening.    |
 | `src/load_balancer.rs`     | `LoadBalancer<S>`: dispatches to the selected mode.   |
-| `src/connection.rs`        | `LBMode`, `ConnectionMode`, shared `ConnectionGuard`.   |
+| `src/connection.rs`        | `LBMode` and the shared `ActiveGuard`.                |
 | `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
 | `src/connection/l7.rs`     | `L7`: HTTP/HTTPS server and request forwarding.       |
 | `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
 | `src/pool/nodes.rs`        | `NodeConfig` (address, weight) and `Node`.            |
-| `src/pool/strategy.rs`     | `NodeSelector` and all strategies.                    |
-| `src/tls.rs`               | Declares the TLS modules.                             |
-| `src/tls/credentials.rs`   | `Credentials`: certificate chain and private key.     |
-| `src/tls/setup.rs`         | `TlsSetup` trait: load credentials, build config.     |
-| `src/tls/tls.rs`           | `Tls`: loads PEM files, builds the `TlsAcceptor`.     |
-| `src/tls/mtls.rs`          | `Mtls` placeholder.                                   |
+| `src/pool/strategy.rs`     | `NodeSelector` trait; declares the strategies.        |
+| `src/pool/strategy/round_robin.rs` | `RoundRobin`.                                 |
+| `src/pool/strategy/least_connections.rs` | `LeastConnections`.                     |
+| `src/pool/strategy/smooth_weighted_round_robin.rs` | `SmoothWeightedRoundRobin`.   |
+| `src/pool/strategy/random.rs` | `Random`.                                          |
+| `src/transport_security.rs` | `TransportSecurity { Plaintext, Tls, MutualTls }`.   |
+| `src/transport_security/http.rs` | `Http`: plain HTTP, nothing to build.           |
+| `src/transport_security/tls.rs` | `TlsSetup` trait: load credentials, build the acceptor. |
+| `src/transport_security/tls/credentials.rs` | `Credentials` and the shared `server_config()`. |
+| `src/transport_security/tls/error.rs` | `TlsError` and `MtlsError`.               |
+| `src/transport_security/tls/https.rs` | `Https`: terminates client TLS.           |
+| `src/transport_security/tls/mtls.rs` | `Mtls`: terminates client TLS, mTLS config for backends. |
 
 ## Known limitations
 
@@ -130,4 +160,4 @@ LoadBalancer<S>
 - [ ] Active health checks
 - [ ] Metrics
 - [x] TLS termination (HTTPS) in L7
-- [ ] mTLS
+- [x] mTLS from rslb to backends

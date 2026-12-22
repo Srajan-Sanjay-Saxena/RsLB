@@ -5,25 +5,25 @@ use rustls::{
     ServerConfig,
 };
 
-use crate::tls::error::TlsError;
+use super::TlsError;
 
 /// Everything rslb loads from PEM files for one side of TLS.
 ///
 /// - `cert_chain` and `private_key` are rslb's identity: who rslb is. The chain
 ///   holds rslb's certificate followed by any intermediate CA certificates. It
 ///   is sent during the handshake; the private key never is.
-/// - `root_ca_certificates` is whom rslb trusts: the CAs used to verify the
-///   other side's certificate. `Tls` doesn't verify clients, so it's empty
+/// - `trusted_cas` is whom rslb trusts: the CAs used to verify the
+///   other side's certificate. `Https` doesn't verify clients, so it's empty
 ///   there. `Mtls` uses it to verify backends.
 pub struct Credentials {
     pub cert_chain: Vec<CertificateDer<'static>>,
     pub private_key: PrivateKeyDer<'static>,
-    pub root_ca_certificates: Vec<CertificateDer<'static>>,
+    pub trusted_cas: Vec<CertificateDer<'static>>,
 }
 
 impl Credentials {
     /// Build the rustls server config that terminates client TLS with
-    /// `cert_chain` and `private_key`. Shared by `Tls` and `Mtls`.
+    /// `cert_chain` and `private_key`. Shared by `Https` and `Mtls`.
     pub fn server_config(&self) -> Result<ServerConfig, TlsError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 

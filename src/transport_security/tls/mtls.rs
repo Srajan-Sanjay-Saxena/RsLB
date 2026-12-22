@@ -1,4 +1,7 @@
-use std::sync::{Arc, RwLock};
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsAcceptor;
@@ -22,12 +25,12 @@ impl Mtls {
     /// Load rslb's certificate and key, and the CA that signed the backends'
     /// certificates, from PEM files.
     pub fn new(
-        cert_path: &str,
-        key_path: &str,
-        trusted_ca_path: &str,
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        trusted_ca_path: impl AsRef<Path>,
     ) -> Result<Self, TlsError> {
         Ok(Self {
-            creds: Self::load_credentials(cert_path, key_path, Some(trusted_ca_path))?,
+            creds: Self::load_credentials(cert_path, key_path, Some(trusted_ca_path.as_ref()))?,
             acceptor: RwLock::new(None),
         })
     }

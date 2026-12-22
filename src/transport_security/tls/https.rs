@@ -1,4 +1,7 @@
-use std::sync::{Arc, RwLock};
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use tokio_rustls::TlsAcceptor;
 
@@ -14,8 +17,8 @@ pub struct Https {
 impl Https {
     /// Load the certificate chain and private key from PEM files.
     pub fn new(
-        cert_path: &str,
-        key_path: &str,
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
     ) -> Result<Self, TlsError> {
         Ok(Self {
             // Https doesn't verify clients, so no root CAs.

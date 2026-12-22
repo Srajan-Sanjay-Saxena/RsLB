@@ -1,0 +1,9 @@
+[package]
+name = "rslb-pool"
+description = "Backend nodes, the pool, and the node selection strategies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand.workspace = true

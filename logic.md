@@ -405,3 +405,28 @@ plain HTTP to a backend.
   ClientHello can't hold a connection open forever (see `toDo.md`).
 - Optionally, verifying client certificates on leg 1 as well. Today `Mtls`
   is mutual only towards backends; clients are not asked for a certificate.
+
+---
+
+## 8. Workspace
+
+### Why move from one binary crate to a workspace?
+
+The code was already split into modules with clear jobs, so they became
+crates along the same lines:
+
+| Crate | Contents | Third-party deps |
+| --- | --- | --- |
+| `rslb-pool` | `Pool`, `Node`, `NodeConfig`, `NodeSelector`, strategies | `rand` |
+| `rslb-tls` | `TransportSecurity`, `Http`, `Https`, `Mtls`, `TlsSetup`, errors | `rustls`, `tokio-rustls`, `rustls-pemfile`, `thiserror` |
+| `rslb-proxy` | `LBMode`, `L4`, `L7`, `ActiveGuard`, `LoadBalancer` | `tokio`, `hyper`, `hyper-util`, `hyper-rustls`, ... |
+| `rslb` | `main.rs` | `tokio` |
+
+What it gives us: the compiler enforces the boundaries (`rslb-pool` can't use
+hyper, `rslb-tls` can't touch `Pool`), a change in one crate doesn't rebuild
+the others, and each crate can be tested on its own (`cargo test -p
+rslb-pool`). Versions are set once in the root `[workspace.dependencies]`.
+
+One consequence: `pub(crate)` no longer reaches across crates. Anything one
+crate uses from another must be `pub`, for example `Pool::pick_node`,
+`Node.in_flight` and `Pool.total_assigned`, which `rslb-proxy` uses.

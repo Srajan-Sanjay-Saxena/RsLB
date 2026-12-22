@@ -31,7 +31,7 @@ cargo run
 curl http://127.0.0.1:8080/
 ```
 
-The listen address and backend addresses are set in `src/main.rs`.
+The listen address and backend addresses are set in `crates/rslb/src/main.rs`.
 
 ## HTTPS (TLS termination)
 
@@ -46,7 +46,7 @@ openssl req -x509 -newkey rsa:2048 \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 ```
 
-Then build L7 with an HTTPS frontend in `src/main.rs`:
+Then build L7 with an HTTPS frontend in `crates/rslb/src/main.rs`:
 
 ```rust
 let https = Https::new("certs/cert.pem", "certs/key.pem")?;
@@ -122,27 +122,43 @@ LoadBalancer<S>
 
 ## Project layout
 
-| File                       | Responsibility                                        |
-| -------------------------- | ----------------------------------------------------- |
-| `src/main.rs`              | Build the pool and load balancer, start listening.    |
-| `src/load_balancer.rs`     | `LoadBalancer<S>`: dispatches to the selected mode.   |
-| `src/connection.rs`        | `LBMode` and the shared `ActiveGuard`.                |
-| `src/connection/l4.rs`     | `L4`: TCP forwarding with `copy_bidirectional`.       |
-| `src/connection/l7.rs`     | `L7`: HTTP/HTTPS server and request forwarding.       |
-| `src/pool.rs`              | `Pool<S>`: nodes, strategy, connection count.         |
-| `src/pool/nodes.rs`        | `NodeConfig` (address, weight) and `Node`.            |
-| `src/pool/strategy.rs`     | `NodeSelector` trait; declares the strategies.        |
-| `src/pool/strategy/round_robin.rs` | `RoundRobin`.                                 |
-| `src/pool/strategy/least_connections.rs` | `LeastConnections`.                     |
-| `src/pool/strategy/smooth_weighted_round_robin.rs` | `SmoothWeightedRoundRobin`.   |
-| `src/pool/strategy/random.rs` | `Random`.                                          |
-| `src/transport_security.rs` | `TransportSecurity { Plaintext, Tls, MutualTls }`.   |
-| `src/transport_security/http.rs` | `Http`: plain HTTP, nothing to build.           |
-| `src/transport_security/tls.rs` | `TlsSetup` trait: load credentials, build the acceptor. |
-| `src/transport_security/tls/credentials.rs` | `Credentials` and the shared `server_config()`. |
-| `src/transport_security/tls/error.rs` | `TlsError` and `MtlsError`.               |
-| `src/transport_security/tls/https.rs` | `Https`: terminates client TLS.           |
-| `src/transport_security/tls/mtls.rs` | `Mtls`: terminates client TLS, mTLS config for backends. |
+rslb is a Cargo workspace. `.git`, `Cargo.lock`, `target/` and `certs/` live at
+the root; each crate lives under `crates/`.
+
+```
+Cargo.toml                      [workspace] + shared dependency versions
+crates/
+├── rslb-pool/                  nodes, the pool, node selection strategies   (deps: rand)
+├── rslb-tls/                   TransportSecurity, Https, Mtls, TLS errors     (deps: rustls, tokio-rustls, ...)
+├── rslb-proxy/                 L4, L7, ActiveGuard, LoadBalancer             (deps: rslb-pool, rslb-tls, tokio, hyper, ...)
+└── rslb/                       the binary: builds a LoadBalancer and runs it
+```
+
+Dependencies point one way: `rslb -> rslb-proxy -> {rslb-pool, rslb-tls}`.
+`rslb-pool` and `rslb-tls` don't depend on each other.
+
+| File | Responsibility |
+| --- | --- |
+| `crates/rslb/src/main.rs` | Build the pool and load balancer, start listening. |
+| `crates/rslb-proxy/src/load_balancer.rs` | `LoadBalancer<S>`: dispatches to the selected mode. |
+| `crates/rslb-proxy/src/connection.rs` | `LBMode` and the shared `ActiveGuard`. |
+| `crates/rslb-proxy/src/connection/l4.rs` | `L4`: TCP forwarding with `copy_bidirectional`. |
+| `crates/rslb-proxy/src/connection/l7.rs` | `L7`: HTTP/HTTPS server and request forwarding. |
+| `crates/rslb-pool/src/lib.rs` | `Pool<S>`: nodes, strategy, connection count. |
+| `crates/rslb-pool/src/nodes.rs` | `NodeConfig` (address, weight) and `Node`. |
+| `crates/rslb-pool/src/strategy.rs` | `NodeSelector` trait; declares the strategies. |
+| `crates/rslb-pool/src/strategy/*.rs` | `RoundRobin`, `LeastConnections`, `SmoothWeightedRoundRobin`, `Random`. |
+| `crates/rslb-tls/src/lib.rs` | `TransportSecurity { Plaintext, Tls, MutualTls }`. |
+| `crates/rslb-tls/src/http.rs` | `Http`: plain HTTP, nothing to build. |
+| `crates/rslb-tls/src/tls.rs` | `TlsSetup` trait: load credentials, build the acceptor. |
+| `crates/rslb-tls/src/tls/setup.rs` | `TlsSetupHelper`: reads the PEM files. |
+| `crates/rslb-tls/src/tls/credentials.rs` | `Credentials` and the shared `server_config()`. |
+| `crates/rslb-tls/src/tls/error.rs` | `TlsError` and `MtlsError`. |
+| `crates/rslb-tls/src/tls/https.rs` | `Https`: terminates client TLS. |
+| `crates/rslb-tls/src/tls/mtls.rs` | `Mtls`: terminates client TLS, mTLS config for backends. |
+
+Useful commands: `cargo build`, `cargo test --workspace`, `cargo test -p rslb-pool`,
+`cargo run` (runs the `rslb` binary).
 
 ## Known limitations
 

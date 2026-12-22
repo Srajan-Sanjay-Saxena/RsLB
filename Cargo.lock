@@ -480,16 +480,41 @@ dependencies = [
 name = "rslb"
 version = "0.1.0"
 dependencies = [
+ "rslb-pool",
+ "rslb-proxy",
+ "rslb-tls",
+ "tokio",
+]
+
+[[package]]
+name = "rslb-pool"
+version = "0.1.0"
+dependencies = [
+ "rand",
+]
+
+[[package]]
+name = "rslb-proxy"
+version = "0.1.0"
+dependencies = [
  "bytes",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "rand",
+ "rslb-pool",
+ "rslb-tls",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "rslb-tls"
+version = "0.1.0"
+dependencies = [
  "rustls",
  "rustls-pemfile",
  "thiserror",
- "tokio",
  "tokio-rustls",
 ]
 

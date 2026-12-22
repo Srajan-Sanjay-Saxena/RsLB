@@ -5,8 +5,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+use rslb_pool::{NodeSelector, Pool};
+
 use super::ActiveGuard;
-use crate::pool::{NodeSelector, Pool};
 
 pub struct L4;
 

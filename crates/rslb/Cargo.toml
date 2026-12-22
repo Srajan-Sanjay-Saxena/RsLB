@@ -1,0 +1,12 @@
+[package]
+name = "rslb"
+description = "RsLb - a load balancer written in Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rslb-pool.workspace = true
+rslb-tls.workspace = true
+rslb-proxy.workspace = true
+tokio.workspace = true

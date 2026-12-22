@@ -1,11 +1,20 @@
-[package]
-name = "rslb"
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "RsLb - a load balancer written in Rust."
 license = "MIT"
 
-[dependencies]
+# Versions live here; each crate opts in with `name.workspace = true`.
+[workspace.dependencies]
+# rslb crates
+rslb-pool = { path = "crates/rslb-pool" }
+rslb-tls = { path = "crates/rslb-tls" }
+rslb-proxy = { path = "crates/rslb-proxy" }
+
+# third party
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }

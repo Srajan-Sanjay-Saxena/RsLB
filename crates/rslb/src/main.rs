@@ -1,13 +1,7 @@
-mod pool;
-mod load_balancer;
-mod connection;
-mod transport_security;
-
 use std::net::SocketAddr;
 
-use connection::{LBMode, L7};
-use load_balancer::LoadBalancer;
-use pool::{NodeConfig, Pool, RoundRobin};
+use rslb_pool::{NodeConfig, Pool, RoundRobin};
+use rslb_proxy::{LBMode, LoadBalancer, L7};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

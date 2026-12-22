@@ -32,11 +32,10 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
+use rslb_pool::{NodeSelector, Pool};
+use rslb_tls::{Http, TransportSecurity};
+
 use super::ActiveGuard;
-use crate::{
-    pool::{NodeSelector, Pool},
-    transport_security::{Http, TransportSecurity},
-};
 
 /// Why forwarding a request to the backend failed.
 enum ForwardError {

@@ -1,0 +1,17 @@
+[package]
+name = "rslb-proxy"
+description = "The L4 and L7 proxies and the LoadBalancer that runs them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rslb-pool.workspace = true
+rslb-tls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true

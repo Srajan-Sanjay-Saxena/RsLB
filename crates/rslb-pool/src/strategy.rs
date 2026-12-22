@@ -24,7 +24,7 @@ pub trait NodeSelector: Send + Sync {
 mod test_nodes {
     use std::sync::atomic::Ordering;
 
-    use crate::pool::{Node, NodeConfig};
+    use crate::{Node, NodeConfig};
 
     /// Nodes with weight 1 and the given in-flight counts.
     pub fn with_in_flight(counts: &[usize]) -> Vec<Node> {

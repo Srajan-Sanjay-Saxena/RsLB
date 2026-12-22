@@ -1,9 +1,8 @@
 use std::{io, net::SocketAddr, sync::Arc};
 
-use crate::{
-    connection::LBMode,
-    pool::{NodeSelector, Pool},
-};
+use rslb_pool::{NodeSelector, Pool};
+
+use crate::connection::LBMode;
 
 /// Main struct that will be the facade for all the internalisations
 /// The logic of keeping pool to be Arc is that , since for every request we are spawning a new
@@ -20,6 +19,7 @@ pub struct LoadBalancer<S: NodeSelector> {
 ///
 /// Example : ---->
 ///
+/// ```ignore
 /// #[tokio::main]
 /// fn main() {
 ///     let x = String::from("srajan saxena");
@@ -29,6 +29,7 @@ pub struct LoadBalancer<S: NodeSelector> {
 ///         println!("{}" , y);
 ///     })
 /// }
+/// ```
 ///
 /// String : Sync
 /// => &String : Send

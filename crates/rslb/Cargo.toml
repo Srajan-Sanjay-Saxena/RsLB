@@ -10,3 +10,11 @@ rslb-pool.workspace = true
 rslb-tls.workspace = true
 rslb-proxy.workspace = true
 tokio.workspace = true
+
+# The package has both a library (src/lib.rs, the `rslb` facade) and a binary
+# (src/main.rs) with the same name. Only the library gets API docs, which
+# avoids a doc output name collision.
+[[bin]]
+name = "rslb"
+path = "src/main.rs"
+doc = false

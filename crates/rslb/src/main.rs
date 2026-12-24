@@ -26,7 +26,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   ))
     let l7 = L7::new();
 
-    // LBMode::Transport(L4) forwards raw TCP instead.
+    // LBMode::Transport(L4::new()) forwards raw TCP instead, and
+    // L4::with_transport_security(TransportSecurity::Tls(..)) terminates TLS first.
     let lb = LoadBalancer::new(
         pool,
         LBMode::Application(l7),

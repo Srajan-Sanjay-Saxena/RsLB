@@ -1,85 +1,88 @@
+//! L4: a TCP load balancer. It never parses HTTP; it only moves bytes.
+//!
+//! | `TransportSecurity` | Client → rslb                  | rslb → node        |
+//! |---------------------|--------------------------------|--------------------|
+//! | `Plaintext`         | TCP (TLS passes through as-is) | TCP                |
+//! | `Tls`               | TLS, terminated at rslb        | TCP                |
+//! | `MutualTls`         | TLS, terminated at rslb        | mutual TLS         |
+//!
+//! | File            | Main responsibility                                  |
+//! |-----------------|------------------------------------------------------|
+//! | `l4.rs`         | L4 configuration and public entry point              |
+//! | `connection.rs` | Incoming TCP connections and client TLS handshake    |
+//! | `proxy.rs`      | Picking a node, node TLS handshake, copying bytes    |
+
+mod connection;
+mod proxy;
+
 use std::{io, net::SocketAddr, sync::Arc};
 
-use tokio::{
-    io::copy_bidirectional,
-    net::{TcpListener, TcpStream},
-};
+use tokio::net::TcpListener;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use rslb_pool::{NodeSelector, Pool};
+use rslb_tls::{Http, TransportSecurity};
 
-use super::ActiveGuard;
+pub struct L4 {
+    pub transport_security: TransportSecurity,
+}
 
-pub struct L4;
+impl Default for L4 {
+    fn default() -> Self {
+        Self {
+            transport_security: TransportSecurity::Plaintext(Http),
+        }
+    }
+}
 
 impl L4 {
-    pub async fn listen<S: NodeSelector + 'static>(
-        &self,
-        address: SocketAddr,
-        pool: Arc<Pool<S>>,
-    ) -> io::Result<()> {
-        let listener = TcpListener::bind(address).await?;
+    /// Plain TCP passthrough.
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-        println!("L4 Load Balancer listening on {address}");
+    pub fn with_transport_security(transport_security: TransportSecurity) -> Self {
+        Self { transport_security }
+    }
 
-        loop {
-            let (client_stream, client_addr) = listener.accept().await?;
-
-            println!("New TCP connection from {client_addr}");
-
-            // total_assigned is incremented by ActiveGuard.
-            let pool = Arc::clone(&pool);
-
-            tokio::spawn(async move {
-                Self::handle_connection(client_stream, pool).await;
-            });
+    /// Tls and MutualTls terminate client TLS the same way ("tls");
+    /// Plaintext has no acceptor ("tcp").
+    fn build_tls_acceptor(&self) -> io::Result<(Option<TlsAcceptor>, &'static str)> {
+        match self.transport_security.tls_setup() {
+            Some(tls) => {
+                tls.build_acceptor()?;
+                Ok((Some(tls.acceptor()?), "tls"))
+            }
+            None => Ok((None, "tcp")),
         }
     }
 
-    async fn handle_connection<S: NodeSelector + 'static>(
-        mut client_stream: TcpStream,
-        pool: Arc<Pool<S>>,
-    ) {
-        // 1. Select a backend.
-        let Some(node) = pool.pick_node() else {
-            eprintln!("No available backend");
-
-            return;
-        };
-
-        let backend_address = node.config.address;
-
-        println!("Selected backend: {backend_address}");
-
-        // 2. Track this TCP connection.
-        let _connection_guard =
-            ActiveGuard::new(&pool.total_assigned, &node.in_flight);
-
-        // 3. Connect to the selected backend.
-        let mut backend_stream = match TcpStream::connect(backend_address).await {
-            Ok(stream) => stream,
-
-            Err(error) => {
-                eprintln!("Failed to connect to backend {backend_address}: {error}");
-
-                return;
+    /// Backend side: only MutualTls connects to nodes over TLS. L4 doesn't
+    /// speak HTTP, so it uses `TlsConnector` directly; each client connection
+    /// gets its own node connection, so there's nothing to pool.
+    fn build_tls_connector(&self) -> io::Result<Option<TlsConnector>> {
+        match &self.transport_security {
+            TransportSecurity::MutualTls(mtls) => {
+                Ok(Some(TlsConnector::from(Arc::new(mtls.client_config()?))))
             }
-        };
-
-        println!("Established connection: {client_stream:?} -> {backend_address}");
-
-        // 4. Forward bytes in both directions.
-        match copy_bidirectional(&mut client_stream, &mut backend_stream).await {
-            Ok((client_to_backend, backend_to_client)) => {
-                println!(
-                    "Connection closed: {backend_address}. \
-                     Client -> Backend: {client_to_backend} bytes, \
-                     Backend -> Client: {backend_to_client} bytes"
-                );
-            }
-
-            Err(error) => {
-                eprintln!("TCP forwarding failed for {backend_address}: {error}");
-            }
+            TransportSecurity::Plaintext(_) | TransportSecurity::Tls(_) => Ok(None),
         }
+    }
+
+    pub async fn listen<S>(&self, address: SocketAddr, pool: Arc<Pool<S>>) -> io::Result<()>
+    where
+        S: NodeSelector + 'static,
+    {
+        // Build TLS acceptor (client side) and TLS connector (node side).
+        let (tls_acceptor, scheme) = self.build_tls_acceptor()?;
+        let tls_connector = self.build_tls_connector()?;
+
+        // Bind listener.
+        let listener = TcpListener::bind(address).await?;
+
+        println!("L4 Load Balancer listening on {scheme}://{address}");
+
+        // Start the accept loop.
+        connection::accept_loop(listener, tls_acceptor, tls_connector, pool).await
     }
 }
